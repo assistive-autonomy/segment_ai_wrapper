@@ -27,7 +27,7 @@ python3 -m pip install --user --upgrade segments-ai "numpy<2" PyYAML
 From the workspace root:
 
 ```bash
-cd ~/segmentAiWrapper_ws
+cd ~/ros2_ws
 colcon build --symlink-install --packages-select segment_ai_wrapper
 source install/setup.bash
 ```
@@ -76,7 +76,7 @@ ros2 run segment_ai_wrapper upload_segments_ros2_mcap.py --api-key-file ~/.segme
 Edit:
 
 ```bash
-nano ~/segmentAiWrapper_ws/src/segment_ai_wrapper/config/segments_upload.yaml
+nano ~/ros2_ws/src/autoannotaion/segment_ai_wrapper/config/segments_upload.yaml
 ```
 
 Current new-bag config:
@@ -85,8 +85,8 @@ Current new-bag config:
 segments_ai:
   api_key_file: "~/.segments_ai_api_key"
 
-  dataset: "dean_village_fastlio_map_tracks_2026_02_25"
-  sample_name: "fastlio_map_output_fix_verify_lidar_top_result_tracks"
+  dataset: "dean_village_fastlio_map_tracks_test"
+  sample_name: "fastlio_map_output_fix_verify_tracks"
   labelset: "ground-truth"
 
   create_dataset: true
@@ -94,7 +94,7 @@ segments_ai:
   dataset_description: "Dean Village FAST-LIO map-frame MCAP upload with lidar-top point clouds, result track boxes, and TF-derived ego poses"
 
 rosbag:
-  bag: "~/ros2_ws/bags/fastlio_map_output_fix_verify"
+  bag: "~/ros2_ws/bags/fastlio_map_output_20260517_122238_with_tracks"
   cloud_topic: "/sensor/lidar/top/points"
   boxes_topic: "/result_tracks_boxes3d"
   class_source_topic: "/result_boxes3d"
@@ -153,11 +153,11 @@ The wrapper assumes the lidar points and marker boxes are already in compatible 
 Use this first to test bag reading, topic compatibility, TF, and label generation:
 
 ```bash
-cd ~/segmentAiWrapper_ws
+cd ~/ros2_ws
 source install/setup.bash
 
 ros2 run segment_ai_wrapper upload_segments_ros2_mcap.py \
-  --config ~/segmentAiWrapper_ws/src/segment_ai_wrapper/config/segments_upload.yaml \
+  --config ~/ros2_ws/src/autoannotaion/segment_ai_wrapper/config/segments_upload.yaml \
   --dry-run \
   --max-frames 5
 ```
@@ -176,11 +176,11 @@ If `~/.segments_ai_api_key` does not exist yet, dry run continues with a warning
 ## 6. Upload the bag
 
 ```bash
-cd ~/segmentAiWrapper_ws
+cd ~/ros2_ws
 source install/setup.bash
 
 ros2 run segment_ai_wrapper upload_segments_ros2_mcap.py \
-  --config ~/segmentAiWrapper_ws/src/segment_ai_wrapper/config/segments_upload.yaml
+  --config ~/ros2_ws/src/autoannotaion/segment_ai_wrapper/config/segments_upload.yaml
 ```
 
 Use a new `sample_name` if you upload the same bag more than once.
@@ -193,8 +193,8 @@ Interactive safe delete:
 
 ```bash
 ros2 run segment_ai_wrapper delete_segments_dataset.py \
-  UniversityofEdinburgh/dean_village_fastlio_map_tracks_2026_02_25 \
-  --config ~/segmentAiWrapper_ws/src/segment_ai_wrapper/config/segments_upload.yaml
+  UniversityofEdinburgh/dean_village_fastlio_map_tracks_test \
+  --config ~/ros2_ws/src/autoannotaion/segment_ai_wrapper/config/segments_upload.yaml
 ```
 
 You must type the full dataset name exactly when prompted.
@@ -203,8 +203,8 @@ Non-interactive delete:
 
 ```bash
 ros2 run segment_ai_wrapper delete_segments_dataset.py \
-  UniversityofEdinburgh/dean_village_fastlio_map_tracks_2026_02_25 \
-  --config ~/segmentAiWrapper_ws/src/segment_ai_wrapper/config/segments_upload.yaml \
+  UniversityofEdinburgh/dean_village_fastlio_map_tracks_test \
+  --config ~/ros2_ws/src/autoannotaion/segment_ai_wrapper/config/segments_upload.yaml \
   --yes
 ```
 
@@ -213,7 +213,7 @@ ros2 run segment_ai_wrapper delete_segments_dataset.py \
 When `create_dataset: true`, use dataset name only plus organization:
 
 ```yaml
-dataset: "dean_village_fastlio_map_tracks_2026_02_25"
+dataset: "dean_village_fastlio_map_tracks_test"
 organization: "UniversityofEdinburgh"
 ```
 

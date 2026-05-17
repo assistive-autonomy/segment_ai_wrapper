@@ -12,7 +12,7 @@ segments_ai:
   dataset_description: "Dean Village FAST-LIO map-frame MCAP upload with lidar-top point clouds, result track boxes, and TF-derived ego poses"
 
 rosbag:
-  bag: "~/ros2_ws/bags/fastlio_map_output_20260516_203609_with_tracks"
+  bag: "~/ros2_ws/bags/fastlio_map_output_20260517_122238_with_tracks"
   cloud_topic: "/sensor/lidar/top/points"
   boxes_topic: "/result_tracks_boxes3d"
   class_source_topic: "/result_boxes3d"
