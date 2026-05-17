@@ -1,0 +1,69 @@
+segments_ai:
+  # Put your Segments.ai API key in this text file only. The file must contain
+  # exactly one non-empty line: the key. Do not put the key directly in YAML.
+  api_key_file: "~/.segments_ai_api_key"
+
+  dataset: "dean_village_fastlio_map_tracks_test"
+  sample_name: "fastlio_map_output_fix_verify_tracks"
+  labelset: "ground-truth"
+
+  create_dataset: true
+  organization: "UniversityofEdinburgh"
+  dataset_description: "Dean Village FAST-LIO map-frame MCAP upload with lidar-top point clouds, result track boxes, and TF-derived ego poses"
+
+rosbag:
+  bag: "~/ros2_ws/bags/fastlio_map_output_20260516_203609_with_tracks"
+  cloud_topic: "/sensor/lidar/top/points"
+  boxes_topic: "/result_tracks_boxes3d"
+  class_source_topic: "/result_boxes3d"
+
+  # Used only when upload.add_ego_pose is true. The wrapper stores per-frame
+  # Segments ego_pose from world_frame -> sensor_frame. If sensor_frame is left
+  # empty, the PointCloud2 header.frame_id is used for each frame.
+  tf_topics:
+    - "/tf"
+    - "/tf_static"
+  world_frame: "map"
+  sensor_frame:
+
+upload:
+  stride: 1
+  max_frames:
+  include_bounds: true
+  upload_labels: true
+  dry_run: false
+  max_label_delta_ms: 100.0
+  max_class_match_distance_m: 3.0
+
+  # Adds supported Segments.ai per-frame ego_pose from /tf and /tf_static.
+  # If the cloud frame_id is already map, this becomes an identity pose.
+  add_ego_pose: true
+  max_tf_delta_ms: 250.0
+
+  fallback_category_id: 14
+
+  # Detector convention in the ROS bag:
+  #   0 = car
+  #   1 = truck
+  #   2 = construction_vehicle
+  #   3 = bus
+  #   4 = trailer
+  #   5 = barrier
+  #   6 = motorcycle
+  #   7 = bicycle
+  #   8 = pedestrian
+  #   9 = traffic_cone
+  #
+  # Current Segments taxonomy does not include construction_vehicle,
+  # trailer, barrier, or traffic_cone, so those map to unknown=14.
+  class_map:
+    0: 2     # vehicle_car
+    1: 6     # vehicle_truck
+    2: 14    # unknown: construction_vehicle
+    3: 1     # vehicle_bus
+    4: 14    # unknown: trailer
+    5: 14    # unknown: barrier
+    6: 13    # vehicle_motorbike
+    7: 9     # vru_bicycle
+    8: 10    # vru_pedestrian
+    9: 14    # unknown: traffic_cone

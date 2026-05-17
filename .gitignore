@@ -1,0 +1,6 @@
+config/segments_upload.local.yaml
+*.pyc
+__pycache__/
+build/
+install/
+log/
