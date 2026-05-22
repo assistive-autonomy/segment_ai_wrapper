@@ -123,6 +123,19 @@ DEFAULT_ROS_CLASS_TO_SEGMENTS_CATEGORY_ID = {
     9: 14,
 }
 
+BEVFUSION_CLASS_COLORS = (
+    (0, (1.00, 0.62, 0.00)),  # car
+    (1, (1.00, 0.39, 0.28)),  # truck
+    (2, (0.91, 0.59, 0.27)),  # construction_vehicle
+    (3, (1.00, 0.27, 0.00)),  # bus
+    (4, (1.00, 0.55, 0.00)),  # trailer
+    (5, (0.44, 0.50, 0.56)),  # barrier
+    (6, (1.00, 0.24, 0.39)),  # motorcycle
+    (7, (0.86, 0.08, 0.24)),  # bicycle
+    (8, (0.00, 0.00, 0.90)),  # pedestrian
+    (9, (0.18, 0.31, 0.31)),  # traffic_cone
+)
+
 
 @dataclass
 class FrameExport:
@@ -687,6 +700,23 @@ def parse_tracking_label_text(text: str) -> tuple[int | None, int | None]:
     return track_id, ros_class_id
 
 
+def ros_class_id_from_marker_color(marker: Any, tolerance: float = 0.05) -> int | None:
+    color = getattr(marker, "color", None)
+    if color is None:
+        return None
+
+    rgb = (float(color.r), float(color.g), float(color.b))
+    best_class: int | None = None
+    best_distance = float("inf")
+    for class_id, class_rgb in BEVFUSION_CLASS_COLORS:
+        distance = math.sqrt(sum((rgb[i] - class_rgb[i]) ** 2 for i in range(3)))
+        if distance < best_distance:
+            best_class = int(class_id)
+            best_distance = distance
+
+    return best_class if best_distance <= tolerance else None
+
+
 def build_marker_label_lookup(marker_array: Any) -> dict[int, dict[str, int]]:
     lookup: dict[int, dict[str, int]] = {}
     for marker in getattr(marker_array, "markers", []):
@@ -729,6 +759,8 @@ def build_detection_class_entries(marker_array: Any) -> list[DetectionClassEntry
 
         semantic_info = label_lookup.get(int(getattr(marker, "id", -1)), {})
         ros_class_id = semantic_info.get("ros_class_id")
+        if ros_class_id is None:
+            ros_class_id = ros_class_id_from_marker_color(marker)
         if ros_class_id is None:
             continue
 

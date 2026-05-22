@@ -1,18 +1,18 @@
 segments_ai:
   # Put your Segments.ai API key in this text file only. The file must contain
   # exactly one non-empty line: the key. Do not put the key directly in YAML.
-  api_key_file: "~/.segments_ai_api_key"
+  api_key_file: "/workspaces/model/.segments_ai_api_key"
 
-  dataset: "dean_village_fastlio_map_tracks_test"
+  dataset: "UniversityofEdinburgh/dean_village_fastlio_map_tracks_test"
   sample_name: "fastlio_map_output_fix_verify_tracks"
   labelset: "ground-truth"
 
-  create_dataset: true
+  create_dataset: false
   organization: "UniversityofEdinburgh"
   dataset_description: "Dean Village FAST-LIO map-frame MCAP upload with lidar-top point clouds, result track boxes, and TF-derived ego poses"
 
 rosbag:
-  bag: "~/ros2_ws/bags/fastlio_map_output_20260517_122238_with_tracks"
+  bag: "/workspaces/output/fastlio_map_output_20260517_122238_with_tracks"
   cloud_topic: "/sensor/lidar/top/points"
   boxes_topic: "/result_tracks_boxes3d"
   class_source_topic: "/result_boxes3d"
