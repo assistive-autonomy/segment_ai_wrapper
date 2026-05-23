@@ -3,7 +3,7 @@ segments_ai:
   # exactly one non-empty line: the key. Do not put the key directly in YAML.
   api_key_file: "/workspaces/model/.segments_ai_api_key"
 
-  dataset: "UniversityofEdinburgh/dean_village_fastlio_map_tracks_test1"
+  dataset: "UniversityofEdinburgh/dean_village_fastlio_map_tracks_test2"
   sample_name: "fastlio_map_output_fix_verify_tracks"
   labelset: "ground-truth"
 

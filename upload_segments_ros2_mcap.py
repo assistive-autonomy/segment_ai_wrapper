@@ -1015,7 +1015,6 @@ def write_binary_xyzi(path: Path, xyzi: np.ndarray) -> None:
 
 def marker_to_segments_cuboid(
     marker: Any,
-    frame_index: int,
     track_ids: TrackIdMapper,
     default_category_id: int,
     marker_label_lookup: dict[int, dict[str, int]],
@@ -1066,7 +1065,6 @@ def marker_to_segments_cuboid(
         "dimensions": dimensions,
         "yaw": float(yaw),
         "is_keyframe": True,
-        "index": int(frame_index),
         "attributes": {
             "ros_marker_ns": str(getattr(marker, "ns", "")),
             "ros_marker_id": int(getattr(marker, "id", ros_track_id)),
@@ -1273,7 +1271,6 @@ def build_sequence_cuboid_label(
             for marker in getattr(marker_frame.msg, "markers", []):
                 ann = marker_to_segments_cuboid(
                     marker=marker,
-                    frame_index=frame.index,
                     track_ids=track_ids,
                     default_category_id=category_id,
                     marker_label_lookup=marker_label_lookup,
@@ -1292,7 +1289,12 @@ def build_sequence_cuboid_label(
                     all_annotations.append(ann)
                     annotations.append(ann)
 
-        label_frames.append({"annotations": annotations})
+        label_frames.append(
+            {
+                "annotations": annotations,
+                "timestamp": str(frame.timestamp_ns),
+            }
+        )
 
     track_class_by_id = {
         track_id: max(class_votes.items(), key=lambda item: item[1])[0]
@@ -1311,6 +1313,35 @@ def build_sequence_cuboid_label(
         "format_version": "0.1",
         "frames": label_frames,
     }
+
+
+def validate_label_frame_timestamps(frames: list[FrameExport], label_attrs: dict[str, Any]) -> None:
+    label_frames = label_attrs.get("frames", [])
+    if len(label_frames) != len(frames):
+        raise RuntimeError(
+            "Label frame count does not match pointcloud frame count: "
+            f"{len(label_frames)} labels vs {len(frames)} pointclouds"
+        )
+
+    mismatches: list[str] = []
+    for index, (frame, label_frame) in enumerate(zip(frames, label_frames)):
+        label_timestamp = label_frame.get("timestamp")
+        if label_timestamp is None:
+            mismatches.append(f"frame {index}: missing label timestamp, expected {frame.timestamp_ns}")
+            continue
+        if str(label_timestamp) != str(frame.timestamp_ns):
+            mismatches.append(
+                f"frame {index}: label timestamp {label_timestamp}, pointcloud timestamp {frame.timestamp_ns}"
+            )
+
+    if mismatches:
+        preview = "; ".join(mismatches[:5])
+        raise RuntimeError(
+            "Label frame timestamps do not match pointcloud frame timestamps. "
+            f"First mismatch(es): {preview}"
+        )
+
+    print(f"Label frame timestamp check passed for {len(frames)} frame(s)")
 
 
 def annotation_summary(label_attrs: dict[str, Any]) -> dict[str, Any]:
@@ -1621,6 +1652,7 @@ def main() -> int:
                 max_class_match_distance_m=args.max_class_match_distance_m,
                 require_cube_markers=not args.allow_non_cube_markers,
             )
+            validate_label_frame_timestamps(frames, label_attrs)
             summary = annotation_summary(label_attrs)
             print(f"Prepared {summary['total']} cuboid annotation(s)")
             print(f"Annotations per frame: {summary['per_frame']}")
