@@ -83,6 +83,7 @@ except Exception as exc:
 
 try:
     from segments import SegmentsClient
+    from segments.exceptions import AlreadyExistsError, NotFoundError
 except Exception as exc:
     raise SystemExit(
         "Could not import the Segments.ai SDK. Install it with:\n"
@@ -1357,33 +1358,83 @@ def make_default_task_attributes(category_name: str, category_id: int) -> dict[s
     }
 
 
-def maybe_create_dataset(args: argparse.Namespace, client: Any) -> None:
-    if not args.create_dataset:
-        return
-
-    if "/" in args.dataset:
-        raise ValueError(
-            "--create-dataset expects --dataset to be just the new dataset name, not owner/name. "
-            "Use --organization if it should be created inside an organization."
-        )
-
-    print(f"Creating Segments.ai dataset: {args.dataset}")
-    client.add_dataset(
-        name=args.dataset,
-        description=args.dataset_description,
-        task_type="pointcloud-cuboid-sequence",
-        task_attributes=make_default_task_attributes(args.category_name, args.category_id),
-        organization=args.organization,
-        enable_interpolation=True,
-        enable_same_dimensions_track_constraint=False,
-        enable_3d_cuboid_rotation=False,
-    )
+def split_dataset_identifier(dataset: str, organization: str | None) -> tuple[str | None, str]:
+    dataset = dataset.strip()
+    if "/" in dataset:
+        owner, name = dataset.split("/", 1)
+        return owner.strip() or organization, name.strip()
+    return organization, dataset
 
 
 def dataset_identifier(args: argparse.Namespace) -> str:
-    if args.create_dataset and args.organization:
-        return f"{args.organization}/{args.dataset}"
-    return args.dataset
+    owner, name = split_dataset_identifier(args.dataset, args.organization)
+    return f"{owner}/{name}" if owner else name
+
+
+def ensure_dataset(args: argparse.Namespace, client: Any) -> str:
+    ds_id = dataset_identifier(args)
+    try:
+        client.get_dataset(ds_id)
+        print(f"Segments.ai dataset exists: {ds_id}")
+        return ds_id
+    except NotFoundError:
+        pass
+
+    if not args.create_dataset:
+        raise RuntimeError(
+            f"Segments.ai dataset does not exist or is not visible to this API key: {ds_id}. "
+            "Set segments_ai.create_dataset: true to create it automatically, or fix segments_ai.dataset."
+        )
+
+    owner, name = split_dataset_identifier(args.dataset, args.organization)
+    if not name:
+        raise ValueError(f"Invalid Segments.ai dataset name: {args.dataset!r}")
+
+    print(f"Creating Segments.ai dataset: {ds_id}")
+    try:
+        client.add_dataset(
+            name=name,
+            description=args.dataset_description,
+            task_type="pointcloud-cuboid-sequence",
+            task_attributes=make_default_task_attributes(args.category_name, args.category_id),
+            organization=owner,
+            enable_interpolation=True,
+            enable_same_dimensions_track_constraint=False,
+            enable_3d_cuboid_rotation=False,
+        )
+    except AlreadyExistsError:
+        print(f"Segments.ai dataset was created by another process: {ds_id}")
+
+    client.get_dataset(ds_id)
+    return ds_id
+
+
+def ensure_labelset(args: argparse.Namespace, client: Any, ds_id: str) -> None:
+    if not args.upload_labels:
+        return
+    try:
+        client.get_labelset(ds_id, args.labelset)
+        print(f"Segments.ai labelset exists: {args.labelset}")
+        return
+    except NotFoundError:
+        pass
+
+    print(f"Creating Segments.ai labelset: {args.labelset}")
+    try:
+        client.add_labelset(ds_id, args.labelset)
+    except AlreadyExistsError:
+        print(f"Segments.ai labelset was created by another process: {args.labelset}")
+
+
+def ensure_sample_absent(args: argparse.Namespace, client: Any, ds_id: str) -> None:
+    samples = client.get_samples(ds_id, name=args.sample_name, per_page=1)
+    if samples:
+        sample = samples[0]
+        sample_uuid = getattr(sample, "uuid", "<unknown>")
+        raise RuntimeError(
+            f"Segments.ai sample already exists in {ds_id}: {args.sample_name} "
+            f"(uuid={sample_uuid}). Use a new pipeline run_stamp/sample name."
+        )
 
 
 def build_parser_with_config() -> argparse.ArgumentParser:
@@ -1498,6 +1549,14 @@ def main() -> int:
     class_id_to_category_id = parse_class_map_json(args.class_map_json)
     print_class_map(class_id_to_category_id)
 
+    client = None
+    ds_id = None
+    if not args.dry_run:
+        client = SegmentsClient(args.api_key)
+        ds_id = ensure_dataset(args, client)
+        ensure_labelset(args, client, ds_id)
+        ensure_sample_absent(args, client, ds_id)
+
     temp_dir = None
     if args.keep_export_dir:
         export_dir = Path(args.keep_export_dir).expanduser()
@@ -1573,9 +1632,8 @@ def main() -> int:
             print(f"First frame file: {frames[0].file_path}")
             return 0
 
-        client = SegmentsClient(args.api_key)
-        maybe_create_dataset(args, client)
-        ds_id = dataset_identifier(args)
+        assert client is not None
+        assert ds_id is not None
 
         upload_frame_assets(client, frames)
         attributes = build_sequence_attributes(frames, include_bounds=args.include_bounds)
