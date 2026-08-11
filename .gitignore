@@ -4,3 +4,7 @@ __pycache__/
 build/
 install/
 log/
+.ros_ws/
+.segments_upload_state/
+.segments_upload_work/
+segments_upload*.log

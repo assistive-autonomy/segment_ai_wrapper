@@ -1,69 +1,136 @@
 segments_ai:
-  # Put your Segments.ai API key in this text file only. The file must contain
-  # exactly one non-empty line: the key. Do not put the key directly in YAML.
-  api_key_file: "~/.segments_ai_api_key"
-
-  dataset: "dean_village_fastlio_map_tracks_test"
-  sample_name: "fastlio_map_output_fix_verify_tracks"
-  labelset: "ground-truth"
-
-  create_dataset: true
+  # Keep the credential outside the repository. The file must contain only the
+  # API key; upload.sh mounts this exact file read-only in the container.
+  api_key_file: "/home/eidf150/eidf150/farhad/segments_ai_api_key"
   organization: "UniversityofEdinburgh"
-  dataset_description: "Dean Village FAST-LIO map-frame MCAP upload with lidar-top point clouds, result track boxes, and TF-derived ego poses"
+  dataset: "segment_samples"
+  task_type: "multisensor-sequence"
+  format_version: "0.2"
+  enable_3d_cuboid_rotation: true
+  labelset: "ground-truth"
+  create_dataset: true
+  dataset_description: >-
+    EIDF multisensor sequences containing four associated LiDAR streams, six
+    camera views with BEV detections rendered into the images, map-frame 3D
+    tracking cuboids, and the complete ROS TF stream.
 
 rosbag:
-  bag: "~/ros2_ws/bags/fastlio_map_output_20260517_122238_with_tracks"
-  cloud_topic: "/sensor/lidar/top/points"
-  boxes_topic: "/result_tracks_boxes3d"
-  class_source_topic: "/result_boxes3d"
-
-  # Used only when upload.add_ego_pose is true. The wrapper stores per-frame
-  # Segments ego_pose from world_frame -> sensor_frame. If sensor_frame is left
-  # empty, the PointCloud2 header.frame_id is used for each frame.
+  # Each matching child directory is uploaded as one multisensor sequence.
+  root: "/mnt/data/test_data/output/segment_samples"
+  bag_glob: "*_fastlio_associated_bev_tracked"
+  association_topic: "/multi_lidar_cam_association/groups"
+  tracking_boxes_topic: "/bevfusion/tracks"
+  # Tracking headers have a producer-defined constant offset from each group.
+  # The uploader derives that offset per bag and rejects >1 ms variation.
+  tracking_group_offset_tolerance_ms: 1.0
   tf_topics:
     - "/tf"
     - "/tf_static"
   world_frame: "map"
-  sensor_frame:
+
+# Sensor order is part of the Segments.ai multisensor label contract. Do not
+# reorder one list without making the identical change in the uploader labels.
+sensors:
+  lidars:
+    - name: "lidar_top"
+      topic: "/sensor/lidar/top/points"
+    - name: "lidar_front"
+      topic: "/sensor/lidar/front/points"
+    - name: "lidar_left"
+      topic: "/sensor/lidar/left/points"
+    - name: "lidar_right"
+      topic: "/sensor/lidar/right/points"
+
+  # These topics already contain the projected BEV boxes and class/score text
+  # in the JPEG pixels. The editable prelabels are the map-frame 3D cuboids.
+  cameras:
+    - name: "camera_fsp_l_bev_detections"
+      topic: "/bevfusion/cameras/fsp_l/detections/compressed"
+      association_source_topic: "/sensor/camera/fsp_l/image_rect_color/compressed"
+    - name: "camera_rsp_l_bev_detections"
+      topic: "/bevfusion/cameras/rsp_l/detections/compressed"
+      association_source_topic: "/sensor/camera/rsp_l/image_rect_color/compressed"
+    - name: "camera_lspf_r_bev_detections"
+      topic: "/bevfusion/cameras/lspf_r/detections/compressed"
+      association_source_topic: "/sensor/camera/lspf_r/image_rect_color/compressed"
+    - name: "camera_lspr_l_bev_detections"
+      topic: "/bevfusion/cameras/lspr_l/detections/compressed"
+      association_source_topic: "/sensor/camera/lspr_l/image_rect_color/compressed"
+    - name: "camera_rspf_l_bev_detections"
+      topic: "/bevfusion/cameras/rspf_l/detections/compressed"
+      association_source_topic: "/sensor/camera/rspf_l/image_rect_color/compressed"
+    - name: "camera_rspr_r_bev_detections"
+      topic: "/bevfusion/cameras/rspr_r/detections/compressed"
+      association_source_topic: "/sensor/camera/rspr_r/image_rect_color/compressed"
+
+# These IDs match the ten classes emitted by the BEVFusion/tracking pipeline.
+# Every class remains distinct in Segments.ai and every object has an instance.
+taxonomy:
+  categories:
+    - id: 1
+      name: "car"
+      color: [255, 158, 0]
+      has_instances: true
+    - id: 2
+      name: "truck"
+      color: [255, 99, 71]
+      has_instances: true
+    - id: 3
+      name: "construction_vehicle"
+      color: [233, 150, 70]
+      has_instances: true
+    - id: 4
+      name: "bus"
+      color: [255, 69, 0]
+      has_instances: true
+    - id: 5
+      name: "trailer"
+      color: [255, 140, 0]
+      has_instances: true
+    - id: 6
+      name: "barrier"
+      color: [255, 201, 14]
+      has_instances: true
+    - id: 7
+      name: "motorcycle"
+      color: [255, 61, 99]
+      has_instances: true
+    - id: 8
+      name: "bicycle"
+      color: [220, 20, 60]
+      has_instances: true
+    - id: 9
+      name: "pedestrian"
+      color: [0, 0, 230]
+      has_instances: true
+    - id: 10
+      name: "traffic_cone"
+      color: [117, 22, 63]
+      has_instances: true
+
+  class_map:
+    car: 1
+    truck: 2
+    construction_vehicle: 3
+    bus: 4
+    trailer: 5
+    barrier: 6
+    motorcycle: 7
+    bicycle: 8
+    pedestrian: 9
+    traffic_cone: 10
 
 upload:
-  stride: 1
-  max_frames:
   include_bounds: true
   upload_labels: true
-  dry_run: false
-  max_label_delta_ms: 100.0
-  max_class_match_distance_m: 3.0
-
-  # Adds supported Segments.ai per-frame ego_pose from /tf and /tf_static.
-  # If the cloud frame_id is already map, this becomes an identity pose.
-  add_ego_pose: true
+  label_status: "prelabeled"
+  upload_tf_sidecar: true
   max_tf_delta_ms: 250.0
-
-  fallback_category_id: 14
-
-  # Detector convention in the ROS bag:
-  #   0 = car
-  #   1 = truck
-  #   2 = construction_vehicle
-  #   3 = bus
-  #   4 = trailer
-  #   5 = barrier
-  #   6 = motorcycle
-  #   7 = bicycle
-  #   8 = pedestrian
-  #   9 = traffic_cone
-  #
-  # Current Segments taxonomy does not include construction_vehicle,
-  # trailer, barrier, or traffic_cone, so those map to unknown=14.
-  class_map:
-    0: 2     # vehicle_car
-    1: 6     # vehicle_truck
-    2: 14    # unknown: construction_vehicle
-    3: 1     # vehicle_bus
-    4: 14    # unknown: trailer
-    5: 14    # unknown: barrier
-    6: 13    # vehicle_motorbike
-    7: 9     # vru_bicycle
-    8: 10    # vru_pedestrian
-    9: 14    # unknown: traffic_cone
+  upload_workers: 8
+  # The SDK first asks the Segments.ai API for a presigned URL. Keep this
+  # globally below the API's rolling request limit even with parallel uploads.
+  asset_requests_per_second: 12.0
+  retries: 8
+  state_dir: ".segments_upload_state"
+  work_dir: ".segments_upload_work"
+  keep_staging: false

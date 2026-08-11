@@ -1,228 +1,144 @@
 # segment_ai_wrapper
 
-ROS 2 package for uploading ROS 2 MCAP lidar bags to Segments.ai.
+Batch uploader for the EIDF automatic-annotation output bags. One command discovers every completed bag under `/mnt/data/test_data/output/segment_samples`, aligns its sensors by association group, and creates one prelabelled multisensor sequence in [UniversityofEdinburgh/segment_samples](https://app.segments.ai/UniversityofEdinburgh/segment_samples).
 
-The package provides two executable nodes:
-
-```bash
-ros2 run segment_ai_wrapper upload_segments_ros2_mcap.py
-ros2 run segment_ai_wrapper delete_segments_dataset.py <owner/dataset_name>
-```
-
-## 1. Install dependencies
-
-```bash
-sudo apt update
-sudo apt install \
-  ros-$ROS_DISTRO-rosbag2-storage-mcap \
-  ros-$ROS_DISTRO-sensor-msgs-py \
-  ros-$ROS_DISTRO-visualization-msgs \
-  ros-$ROS_DISTRO-rosidl-runtime-py
-
-python3 -m pip install --user --upgrade segments-ai "numpy<2" PyYAML
-```
-
-## 2. Build the package
-
-From the workspace root:
-
-```bash
-cd ~/ros2_ws
-colcon build --symlink-install --packages-select segment_ai_wrapper
-source install/setup.bash
-```
-
-Check that the nodes are available:
-
-```bash
-ros2 run segment_ai_wrapper upload_segments_ros2_mcap.py --help
-ros2 run segment_ai_wrapper delete_segments_dataset.py --help
-```
-
-## 3. Store the Segments.ai API key in a text file
-
-Do not put the API key directly in `segments_upload.yaml`.
-
-Create a private text file with exactly one non-empty line: the key itself. Do not add quotes, comments, or YAML formatting.
-
-```bash
-nano ~/.segments_ai_api_key
-chmod 600 ~/.segments_ai_api_key
-```
-
-Example file content:
+Each bag directory becomes one Segments.ai sample. For example:
 
 ```text
-YOUR_SEGMENTS_API_KEY
+/mnt/data/test_data/output/segment_samples/
+  2026_07_24-14_42_17_deanvillage_standrewsq_0_fastlio_associated_bev_tracked/
+  2026_07_24-14_42_17_deanvillage_standrewsq_1_fastlio_associated_bev_tracked/
 ```
 
-The upload and delete nodes read this path from:
+creates two samples named after those directories. Re-running the uploader resumes incomplete asset uploads and does not create duplicate samples.
 
-```yaml
-segments_ai:
-  api_key_file: "~/.segments_ai_api_key"
+## Uploaded data contract
+
+The dataset task type is `multisensor-sequence`. Every sequence uses `/multi_lidar_cam_association/groups` as its frame index and synchronization contract. LiDAR records are resolved by the association source indices, each rendered camera timestamp is checked against its raw-camera association entry, and the tracking sequence is accepted only when its producer offset from the association timeline remains stable. The uploader does not independently zip or nearest-time-match sensor messages.
+
+Four `pointcloud-cuboid-sequence` sensors are uploaded:
+
+- `lidar_top`: `/sensor/lidar/top/points`
+- `lidar_front`: `/sensor/lidar/front/points`
+- `lidar_left`: `/sensor/lidar/left/points`
+- `lidar_right`: `/sensor/lidar/right/points`
+
+Six `image-vector-sequence` sensors are uploaded:
+
+- `camera_fsp_l_bev_detections`: `/bevfusion/cameras/fsp_l/detections/compressed`
+- `camera_rsp_l_bev_detections`: `/bevfusion/cameras/rsp_l/detections/compressed`
+- `camera_lspf_r_bev_detections`: `/bevfusion/cameras/lspf_r/detections/compressed`
+- `camera_lspr_l_bev_detections`: `/bevfusion/cameras/lspr_l/detections/compressed`
+- `camera_rspf_l_bev_detections`: `/bevfusion/cameras/rspf_l/detections/compressed`
+- `camera_rspr_r_bev_detections`: `/bevfusion/cameras/rspr_r/detections/compressed`
+
+These JPEGs already have the BEV detections projected and rendered into the pixels. The bags do not contain separate machine-readable 2D detections, so the camera label frames are intentionally empty; the visible camera boxes remain part of each uploaded image.
+
+The editable prelabels are map-frame 3D tracking cuboids from `/bevfusion/tracks`. Labels are added to the configured `ground-truth` labelset with Segments.ai status `PRELABELED`. Track IDs, full cuboid quaternions, yaw, dimensions, and the mapping back to the original tracking objects are preserved. The configured taxonomy is deliberately one-to-one with the producer classes:
+
+| Category ID | Class |
+| ---: | --- |
+| 1 | `car` |
+| 2 | `truck` |
+| 3 | `construction_vehicle` |
+| 4 | `bus` |
+| 5 | `trailer` |
+| 6 | `barrier` |
+| 7 | `motorcycle` |
+| 8 | `bicycle` |
+| 9 | `pedestrian` |
+| 10 | `traffic_cone` |
+
+An unconfigured class is an error; it is never silently collapsed into an `unknown` category.
+
+The uploader reads every transform from `/tf` and `/tf_static`. It resolves `map` to each LiDAR frame for the corresponding point-cloud `ego_pose`. It also serializes every dynamic and static transform record to a normalized, gzipped JSONL sidecar, uploads those bytes with Segments.ai's permitted `.bin` asset suffix, and records its URL, encoding, counts, and frame-edge inventory in the sample metadata. Segments.ai does not expose TF as a native visual sensor, so the sidecar is the complete semantic representation of the bag transforms.
+
+## Configuration
+
+The checked-in configuration is [config/segments_upload.yaml](config/segments_upload.yaml). It defines the organization, dataset, bag-discovery root, exact topic set, taxonomy, TF tolerance, upload concurrency, and resumable state/work directories.
+
+The API key is not stored in this repository. On this EIDF VM it must be a single line in:
+
+```text
+/home/eidf150/eidf150/farhad/segments_ai_api_key
 ```
 
-There is no `api_key` field in YAML anymore. The nodes do not read a key from YAML.
-
-You can also override the key-file path from the command line:
+Keep the file private:
 
 ```bash
-ros2 run segment_ai_wrapper upload_segments_ros2_mcap.py --api-key-file ~/.segments_ai_api_key
+chmod 600 /home/eidf150/eidf150/farhad/segments_ai_api_key
 ```
 
-## 4. Configure upload YAML for the new bag
+Do not put the key directly in YAML, logs, shell history, or Git. The YAML contains only the path to the key file.
 
-Edit:
+To use another key-file location with `upload.sh`, set `SEGMENTS_AI_API_KEY_FILE`; the wrapper deliberately rejects a raw `--api-key-file` argument so the selected file is always mounted read-only into the container.
+
+## One-command upload
+
+Prerequisites on the EIDF VM are Docker access, the local `offline-adas-ros-jazzy:local` base image, the `multi_lidar_cam_association` checkout at `/home/eidf150/eidf150/farhad/workspaces/multi_lidar_cam_association`, and network access for the first wrapper-image build and Segments.ai upload. The checked-in Dockerfile installs the pinned Segments.ai SDK; the multisensor uploader is intended to run through `upload.sh`, not directly through `ros2 run`.
+
+From this repository:
 
 ```bash
-nano ~/ros2_ws/src/autoannotaion/segment_ai_wrapper/config/segments_upload.yaml
+./upload.sh
 ```
 
-Current new-bag config:
+`upload.sh` builds or reuses the small ROS Jazzy wrapper image, builds the association message package needed to deserialize `AssociationGroup`, and runs the complete batch. It does not rebuild or modify the DeepStream/TensorRT A100 image.
 
-```yaml
-segments_ai:
-  api_key_file: "~/.segments_ai_api_key"
+The uploader processes bag directories one at a time. For each sample it validates association groups, required topics, frame counts, TF resolution, and class mappings before publishing the sample and its `PRELABELED` label. Successfully uploaded asset URLs are retained under the ignored local state directory, so an interrupted run can continue without re-uploading completed assets.
 
-  dataset: "dean_village_fastlio_map_tracks_test"
-  sample_name: "fastlio_map_output_fix_verify_tracks"
-  labelset: "ground-truth"
+If a sample with the same name is already present, the uploader verifies it instead of creating another sample. A completed run checks that every discovered bag has exactly one corresponding sample and a prelabelled label in `UniversityofEdinburgh/segment_samples`.
 
-  create_dataset: true
-  organization: "UniversityofEdinburgh"
-  dataset_description: "Dean Village FAST-LIO map-frame MCAP upload with lidar-top point clouds, result track boxes, and TF-derived ego poses"
+## Validation commands
 
-rosbag:
-  bag: "~/ros2_ws/bags/fastlio_map_output_20260517_122238_with_tracks"
-  cloud_topic: "/sensor/lidar/top/points"
-  boxes_topic: "/result_tracks_boxes3d"
-  class_source_topic: "/result_boxes3d"
-
-  # Used only when upload.add_ego_pose is true.
-  # If sensor_frame is empty, the PointCloud2 header.frame_id is used.
-  tf_topics:
-    - "/tf"
-    - "/tf_static"
-  world_frame: "map"
-  sensor_frame:
-
-upload:
-  stride: 1
-  max_frames:
-  include_bounds: true
-  upload_labels: true
-  dry_run: false
-  max_label_delta_ms: 100.0
-  max_class_match_distance_m: 3.0
-
-  # Adds per-frame Segments ego_pose from /tf and /tf_static.
-  # If the cloud frame_id is already map, this becomes an identity pose.
-  add_ego_pose: true
-  max_tf_delta_ms: 250.0
-
-  fallback_category_id: 14
-
-  # Detector class convention:
-  # 0 car, 1 truck, 2 construction_vehicle, 3 bus, 4 trailer,
-  # 5 barrier, 6 motorcycle, 7 bicycle, 8 pedestrian, 9 traffic_cone
-  class_map:
-    0: 2     # vehicle_car
-    1: 6     # vehicle_truck
-    2: 14    # unknown: construction_vehicle
-    3: 1     # vehicle_bus
-    4: 14    # unknown: trailer
-    5: 14    # unknown: barrier
-    6: 13    # vehicle_motorbike
-    7: 9     # vru_bicycle
-    8: 10    # vru_pedestrian
-    9: 14    # unknown: traffic_cone
-```
-
-Important topics in the new bag:
-
-- Point cloud: `/sensor/lidar/top/points`
-- Tracking boxes: `/result_tracks_boxes3d`
-- TF: `/tf` and `/tf_static`
-- Map/world frame: `map`
-
-The wrapper assumes the lidar points and marker boxes are already in compatible coordinates. With this bag, both lidar and `/result_tracks_boxes3d` are expected to be based on the `map` TF link.
-
-## 5. Dry run without uploading
-
-Use this first to test bag reading, topic compatibility, TF, and label generation:
+Validate every local bag and build the upload payloads without contacting Segments.ai or uploading assets:
 
 ```bash
-cd ~/ros2_ws
-source install/setup.bash
-
-ros2 run segment_ai_wrapper upload_segments_ros2_mcap.py \
-  --config ~/ros2_ws/src/autoannotaion/segment_ai_wrapper/config/segments_upload.yaml \
-  --dry-run \
-  --max-frames 5
+./upload.sh --preflight-only
 ```
 
-Dry run does not upload assets, samples, or labels. It will print:
-
-- configured topic compatibility results
-- PointCloud2 `frame_id` values
-- MarkerArray `frame_id` values
-- first MarkerArray namespace/type/text summary
-- TF message counts when `add_ego_pose: true`
-- prepared cuboid annotation counts
-
-If `~/.segments_ai_api_key` does not exist yet, dry run continues with a warning because uploading is disabled.
-
-## 6. Upload the bag
+Verify the remote dataset, expected sample names, and `PRELABELED` labels without uploading:
 
 ```bash
-cd ~/ros2_ws
-source install/setup.bash
-
-ros2 run segment_ai_wrapper upload_segments_ros2_mcap.py \
-  --config ~/ros2_ws/src/autoannotaion/segment_ai_wrapper/config/segments_upload.yaml
+./upload.sh --verify-only
 ```
 
-Use a new `sample_name` if you upload the same bag more than once.
-
-## 7. Delete a Segments.ai dataset
-
-The delete helper also reads only the key-file path from the config. It does not read a raw key from YAML.
-
-Interactive safe delete:
+The normal upload is safe to repeat after either command:
 
 ```bash
-ros2 run segment_ai_wrapper delete_segments_dataset.py \
-  UniversityofEdinburgh/dean_village_fastlio_map_tracks_test \
-  --config ~/ros2_ws/src/autoannotaion/segment_ai_wrapper/config/segments_upload.yaml
+./upload.sh
 ```
 
-You must type the full dataset name exactly when prompted.
+## Safe sample and dataset deletion
 
-Non-interactive delete:
+Use the Docker-backed `delete.sh`; it uses the same configured dataset and private API-key file as `upload.sh`. No destructive action is implicit: you must select `--sample`, `--sample-uuid`, or `--delete-dataset`, and the command asks for an exact typed confirmation unless `--yes` is deliberately supplied.
+
+List the current samples without deleting anything:
 
 ```bash
-ros2 run segment_ai_wrapper delete_segments_dataset.py \
-  UniversityofEdinburgh/dean_village_fastlio_map_tracks_test \
-  --config ~/ros2_ws/src/autoannotaion/segment_ai_wrapper/config/segments_upload.yaml \
-  --yes
+./delete.sh --list-samples
 ```
 
-## 8. Notes
+Delete exactly one sample by exact name:
 
-When `create_dataset: true`, use dataset name only plus organization:
-
-```yaml
-dataset: "dean_village_fastlio_map_tracks_test"
-organization: "UniversityofEdinburgh"
+```bash
+./delete.sh --sample 'EXACT_SAMPLE_NAME'
 ```
 
-When `create_dataset: false`, use the full dataset identifier:
+You can instead select an already-verified UUID:
 
-```yaml
-dataset: "UniversityofEdinburgh/existing_dataset_name"
+```bash
+./delete.sh --sample-uuid 'EXACT_SAMPLE_UUID'
 ```
 
-The wrapper does not intentionally overwrite existing Segments.ai samples. Use a new `sample_name` or delete the old dataset/sample first.
+Deleting the complete configured dataset is a separate explicit action:
 
-Do not commit real API keys. If a key is exposed, rotate it in Segments.ai.
+```bash
+./delete.sh --delete-dataset
+```
+
+Pass an `owner/name` positional argument before the action to administer another dataset. The helper resolves and displays the exact remote target before confirmation, scopes sample deletion to that dataset, and verifies that exactly one object disappeared. It never deletes local bags or `.segments_upload_state`. Consequently, running `./upload.sh` after remote deletion will recreate any sample still selected by `bag_glob`, and it will recreate the configured dataset if that dataset was removed.
+
+## Legacy helpers
+
+`upload_segments_ros2_mcap.py` remains available for the older single-LiDAR workflow. The new multisensor uploader also imports its TF and quaternion helpers, so the file is still required and must not be removed yet. `delete_segments_dataset.py` is the Python implementation behind `delete.sh` and remains installed for ROS-package users. The automatic multisensor batch workflow is `upload.sh`; do not use the legacy single-bag uploader for the `segment_samples` dataset.

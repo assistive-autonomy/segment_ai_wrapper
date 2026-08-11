@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""
-Delete a Segments.ai dataset from a ROS 2 package command.
+"""Safely list or delete Segments.ai datasets and samples.
 
 Usage:
-  ros2 run segment_ai_wrapper delete_segments_dataset.py UniversityofEdinburgh/my_dataset
+  delete_segments_dataset.py --list-datasets
+  delete_segments_dataset.py UniversityofEdinburgh/my_dataset --list-samples
+  delete_segments_dataset.py UniversityofEdinburgh/my_dataset --sample exact_sample_name
+  delete_segments_dataset.py UniversityofEdinburgh/my_dataset --sample-uuid UUID
+  delete_segments_dataset.py UniversityofEdinburgh/my_dataset --delete-dataset
 
-List visible datasets:
-  ros2 run segment_ai_wrapper delete_segments_dataset.py --list --owner UniversityofEdinburgh
-
-Non-interactive deletion:
-  ros2 run segment_ai_wrapper delete_segments_dataset.py UniversityofEdinburgh/my_dataset --yes
+Every destructive action requires an explicit action flag and typed confirmation.
+Pass --yes only for intentional non-interactive deletion.
 
 Config/API key lookup order:
   1. --api-key-file CLI argument
@@ -29,11 +29,15 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+
+DATASET_IDENTIFIER = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 try:
     from ament_index_python.packages import get_package_share_directory
@@ -52,6 +56,10 @@ except Exception as exc:
 
 
 def default_config_path() -> Path | None:
+    source_config = Path(__file__).resolve().parent / "config" / "segments_upload.yaml"
+    if source_config.is_file():
+        return source_config
+
     if get_package_share_directory is None:
         return None
 
@@ -86,6 +94,33 @@ def organization_from_config(config: dict[str, Any]) -> str | None:
     return segments_ai.get("organization") or None
 
 
+def dataset_from_config(config: dict[str, Any]) -> str | None:
+    segments_ai = config.get("segments_ai", {}) or {}
+    dataset = segments_ai.get("dataset") or None
+    if not dataset:
+        return None
+    dataset = str(dataset).strip()
+    if "/" in dataset:
+        return dataset
+    organization = organization_from_config(config)
+    return f"{organization}/{dataset}" if organization else None
+
+
+def validate_dataset_identifier(value: str) -> str:
+    dataset = value.strip()
+    parts = dataset.split("/")
+    if (
+        DATASET_IDENTIFIER.fullmatch(dataset) is None
+        or len(parts) != 2
+        or any(part in {".", ".."} for part in parts)
+    ):
+        raise ValueError(
+            "Dataset identifier must be exactly owner/name using only letters, numbers, "
+            "underscore, hyphen, or dot"
+        )
+    return dataset
+
+
 def read_api_key_file(path: str | Path | None) -> str | None:
     if not path:
         return None
@@ -95,25 +130,29 @@ def read_api_key_file(path: str | Path | None) -> str | None:
         raise FileNotFoundError(f"Segments.ai API key file does not exist: {key_path}")
     if not key_path.is_file():
         raise ValueError(f"Segments.ai API key path is not a file: {key_path}")
+    if key_path.stat().st_mode & 0o077:
+        raise PermissionError(
+            f"Segments.ai API key file must not be group/world accessible: {key_path}"
+        )
 
-    content = key_path.read_text(encoding="utf-8").strip()
-    non_empty_lines = [line.strip() for line in content.splitlines() if line.strip()]
-    if len(non_empty_lines) != 1:
+    lines = key_path.read_text(encoding="utf-8").splitlines()
+    if len(lines) != 1 or not lines[0].strip() or lines[0] != lines[0].strip():
         raise ValueError(
-            "Segments.ai API key file must contain exactly one non-empty line: "
+            "Segments.ai API key file must contain exactly one non-empty, unquoted line: "
             f"{key_path}"
         )
-    return non_empty_lines[0]
+    return lines[0]
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Delete a Segments.ai dataset using API credentials from YAML."
+        description="Safely list or delete Segments.ai datasets and individual samples.",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "dataset",
         nargs="?",
-        help="Dataset identifier to delete, e.g. UniversityofEdinburgh/dean_village_mcap_wrapper_test_2026_02_25",
+        help="Dataset owner/name. Defaults to organization + dataset from the YAML config.",
     )
     parser.add_argument(
         "--config",
@@ -125,15 +164,38 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Path to a text file containing only the Segments.ai API key.",
     )
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument(
+        "--list",
+        "--list-datasets",
+        dest="list_datasets",
+        action="store_true",
+        help="List visible datasets without deleting anything.",
+    )
+    action.add_argument(
+        "--list-samples",
+        action="store_true",
+        help="List samples in the selected dataset without deleting anything.",
+    )
+    action.add_argument(
+        "--sample",
+        metavar="EXACT_NAME",
+        help="Delete the one sample whose name exactly matches this value.",
+    )
+    action.add_argument(
+        "--sample-uuid",
+        metavar="UUID",
+        help="Delete one sample by UUID after verifying that it belongs to the selected dataset.",
+    )
+    action.add_argument(
+        "--delete-dataset",
+        action="store_true",
+        help="Delete the selected dataset and every remote sample and label it contains.",
+    )
     parser.add_argument(
         "--yes",
         action="store_true",
-        help="Delete without interactive confirmation.",
-    )
-    parser.add_argument(
-        "--list",
-        action="store_true",
-        help="List datasets visible to this API key, then exit without deleting.",
+        help="Skip typed confirmation for the explicitly selected destructive action.",
     )
     parser.add_argument(
         "--owner",
@@ -143,7 +205,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--filter",
         default=None,
-        help="Optional case-insensitive substring filter for --list output.",
+        help="Optional case-insensitive substring filter for dataset or sample list output.",
     )
     return parser
 
@@ -200,6 +262,30 @@ def fetch_dataset_identifiers(client: SegmentsClient, owner: str | None = None) 
     return sorted(set(identifiers))
 
 
+def fetch_samples(
+    client: SegmentsClient,
+    dataset: str,
+    name: str | None = None,
+) -> list[Any]:
+    samples: list[Any] = []
+    page = 1
+    per_page = 1000
+    while True:
+        batch = client.get_samples(
+            dataset,
+            name=name,
+            per_page=per_page,
+            page=page,
+        )
+        if not batch:
+            break
+        samples.extend(batch)
+        if len(batch) < per_page:
+            break
+        page += 1
+    return samples
+
+
 def print_dataset_list(identifiers: list[str], filter_text: str | None = None) -> None:
     if filter_text:
         needle = filter_text.lower()
@@ -212,6 +298,68 @@ def print_dataset_list(identifiers: list[str], filter_text: str | None = None) -
     print("Datasets visible to this API key:")
     for identifier in identifiers:
         print(f"  {identifier}")
+
+
+def print_sample_list(samples: list[Any], filter_text: str | None = None) -> None:
+    if filter_text:
+        needle = filter_text.lower()
+        samples = [
+            sample for sample in samples
+            if needle in str(sample.name).lower() or needle in str(sample.uuid).lower()
+        ]
+    if not samples:
+        print("No matching samples found in this dataset.")
+        return
+    print("Samples in this dataset:")
+    for sample in sorted(samples, key=lambda item: (str(item.name), str(item.uuid))):
+        print(f"  {sample.name}  [{sample.uuid}]")
+
+
+def resolve_sample_by_name(client: SegmentsClient, dataset: str, name: str) -> Any:
+    requested = name.strip()
+    if not requested:
+        raise ValueError("Sample name cannot be empty")
+    matches = [
+        sample for sample in fetch_samples(client, dataset, name=requested)
+        if str(sample.name) == requested
+    ]
+    if not matches:
+        visible_names = [str(sample.name) for sample in fetch_samples(client, dataset)]
+        suggestions = difflib.get_close_matches(requested, visible_names, n=5, cutoff=0.35)
+        detail = f" Closest names: {suggestions}" if suggestions else ""
+        raise ValueError(
+            f"No sample has the exact name {requested!r} in {dataset}.{detail} Nothing was deleted."
+        )
+    if len(matches) != 1:
+        raise ValueError(
+            f"Found {len(matches)} samples with exact name {requested!r} in {dataset}; "
+            "use --sample-uuid so the target is unambiguous"
+        )
+    return matches[0]
+
+
+def resolve_sample_by_uuid(client: SegmentsClient, dataset: str, sample_uuid: str) -> Any:
+    requested = sample_uuid.strip()
+    if not requested:
+        raise ValueError("Sample UUID cannot be empty")
+    try:
+        sample = client.get_sample(requested)
+    except NotFoundError as exc:
+        raise ValueError(f"Sample UUID {requested!r} does not exist. Nothing was deleted.") from exc
+
+    reported_dataset = str(getattr(sample, "dataset_full_name", "") or "")
+    if reported_dataset and reported_dataset != dataset:
+        raise ValueError(
+            f"Sample UUID {requested} belongs to {reported_dataset}, not {dataset}. Nothing was deleted."
+        )
+    if not reported_dataset:
+        matches = [item for item in fetch_samples(client, dataset) if str(item.uuid) == requested]
+        if len(matches) != 1:
+            raise ValueError(
+                f"Could not prove that sample UUID {requested} belongs to {dataset}. Nothing was deleted."
+            )
+        sample = matches[0]
+    return sample
 
 
 def print_not_found_help(client: SegmentsClient, requested_dataset: str, owner: str | None) -> None:
@@ -276,13 +424,24 @@ def print_not_found_help(client: SegmentsClient, requested_dataset: str, owner: 
     print(f"  ros2 run segment_ai_wrapper delete_segments_dataset.py --list{owner_arg} --config <path-to-segments_upload.yaml>")
 
 
-def confirm_delete(dataset: str) -> bool:
+def confirm_delete_dataset(dataset: str) -> bool:
     print()
     print("WARNING: this will permanently delete the Segments.ai dataset:")
     print(f"  {dataset}")
     print()
     answer = input("Type the full dataset name to confirm deletion: ").strip()
     return answer == dataset
+
+
+def confirm_delete_sample(dataset: str, sample: Any) -> bool:
+    print()
+    print("WARNING: this will permanently delete exactly one Segments.ai sample:")
+    print(f"  Dataset: {dataset}")
+    print(f"  Sample:  {sample.name}")
+    print(f"  UUID:    {sample.uuid}")
+    print()
+    answer = input("Type the full sample UUID to confirm deletion: ").strip()
+    return answer == str(sample.uuid)
 
 
 def main() -> int:
@@ -301,38 +460,86 @@ def main() -> int:
 
     client = SegmentsClient(api_key)
 
-    if args.list:
+    if args.list_datasets:
+        if args.yes:
+            parser.error("--yes is only valid with a delete action")
         print_dataset_list(fetch_dataset_identifiers(client, owner), args.filter)
         return 0
 
-    if not args.dataset:
-        parser.error("dataset is required unless --list is used")
-
-    dataset = args.dataset.strip()
+    dataset = args.dataset.strip() if args.dataset else dataset_from_config(config)
     if not dataset:
-        raise ValueError("Dataset identifier cannot be empty")
-
-    if "/" not in dataset:
         raise ValueError(
-            "Dataset identifier should include owner/name, e.g. "
-            "UniversityofEdinburgh/dean_village_mcap_wrapper_test_2026_02_25"
+            "Dataset is required: pass owner/name or configure both "
+            "segments_ai.organization and segments_ai.dataset"
         )
 
-    if not args.yes and not confirm_delete(dataset):
-        print("Deletion cancelled.")
-        return 2
+    dataset = validate_dataset_identifier(dataset)
 
-    print(f"Deleting dataset: {dataset}")
     try:
-        client.delete_dataset(dataset)
+        client.get_dataset(dataset)
     except NotFoundError:
         print_not_found_help(client, dataset, owner)
         return 1
 
-    print("Deleted.")
-    return 0
+    if args.list_samples:
+        if args.yes:
+            parser.error("--yes is only valid with a delete action")
+        print_sample_list(fetch_samples(client, dataset), args.filter)
+        return 0
+
+    if args.filter:
+        parser.error("--filter is only valid with --list-datasets or --list-samples")
+
+    if args.delete_dataset:
+        if not args.yes and not confirm_delete_dataset(dataset):
+            print("Deletion cancelled. Nothing was deleted.")
+            return 2
+        print(f"Deleting dataset: {dataset}")
+        client.delete_dataset(dataset)
+        try:
+            client.get_dataset(dataset)
+        except NotFoundError:
+            print("Deleted exactly one dataset. Local bags and upload state were not changed.")
+            print("Running ./upload.sh later will recreate the configured dataset from local bags.")
+            return 0
+        raise RuntimeError(f"dataset still exists after delete request: {dataset}")
+
+    if args.sample is not None:
+        sample = resolve_sample_by_name(client, dataset, args.sample)
+    elif args.sample_uuid is not None:
+        sample = resolve_sample_by_uuid(client, dataset, args.sample_uuid)
+    else:
+        parser.error("select --sample, --sample-uuid, --delete-dataset, or a list action")
+
+    if not args.yes and not confirm_delete_sample(dataset, sample):
+        print("Deletion cancelled. Nothing was deleted.")
+        return 2
+
+    print("Deleting exactly one sample:")
+    print(f"  Dataset: {dataset}")
+    print(f"  Sample:  {sample.name}")
+    print(f"  UUID:    {sample.uuid}")
+    response = client.delete_samples(dataset, [str(sample.uuid)])
+    deleted_count = int(getattr(response, "deleted_count", 0))
+    if deleted_count != 1:
+        raise RuntimeError(
+            f"Segments.ai reported deleted_count={deleted_count}, expected exactly 1"
+        )
+    try:
+        client.get_sample(str(sample.uuid))
+    except NotFoundError:
+        print("Deleted exactly one sample. No dataset or other sample was deleted.")
+        print("Local bags and upload state were not changed; ./upload.sh would recreate this sample.")
+        return 0
+    raise RuntimeError(f"sample still exists after delete request: {sample.uuid}")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
-
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("Interrupted. Verify the remote state before retrying.", file=sys.stderr)
+        sys.exit(130)
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
