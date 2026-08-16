@@ -27,6 +27,7 @@ rosbag:
     - "/tf"
     - "/tf_static"
   world_frame: "map"
+  body_frame: "body"
 
 # Sensor order is part of the Segments.ai multisensor label contract. Do not
 # reorder one list without making the identical change in the uploader labels.
@@ -121,6 +122,10 @@ taxonomy:
     traffic_cone: 10
 
 upload:
+  # The raw sweeps span about 100 ms. Transform every point with its own
+  # FastLIO pose before uploading so map-frame cuboids align with the cloud.
+  deskew_lidar: true
+  max_pose_extrapolation_ms: 110.0
   include_bounds: true
   upload_labels: true
   label_status: "prelabeled"

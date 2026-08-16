@@ -3,12 +3,28 @@ set -Eeuo pipefail
 
 PROJECT_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 readonly PROJECT_ROOT
+
+LOCAL_ENV_FILE=$(realpath -m -- "${SEGMENTS_UPLOAD_LOCAL_ENV:-${PROJECT_ROOT}/config/segments_upload.local.env}")
+readonly LOCAL_ENV_FILE
+if [[ -e "${LOCAL_ENV_FILE}" ]]; then
+  if [[ ! -f "${LOCAL_ENV_FILE}" || ! -r "${LOCAL_ENV_FILE}" ]]; then
+    echo "ERROR: local settings are not a readable file: ${LOCAL_ENV_FILE}" >&2
+    exit 1
+  fi
+  set -a
+  # shellcheck source=/dev/null
+  source "${LOCAL_ENV_FILE}"
+  set +a
+fi
+
 CONFIG_FILE=$(realpath -m -- "${SEGMENTS_UPLOAD_CONFIG:-${PROJECT_ROOT}/config/segments_upload.yaml}")
 readonly CONFIG_FILE
 ASSOCIATION_SOURCE=$(realpath -m -- "${MULTI_LIDAR_CAM_ASSOCIATION_ROOT:-/home/eidf150/eidf150/farhad/workspaces/multi_lidar_cam_association}")
 readonly ASSOCIATION_SOURCE
 API_KEY_FILE=$(realpath -m -- "${SEGMENTS_AI_API_KEY_FILE:-/home/eidf150/eidf150/farhad/segments_ai_api_key}")
 readonly API_KEY_FILE
+BAG_ROOT=$(realpath -m -- "${SEGMENTS_BAG_ROOT:-/mnt/data/test_data/output/segment_samples}")
+readonly BAG_ROOT
 readonly ROS_BASE_IMAGE="${SEGMENTS_ROS_BASE_IMAGE:-offline-adas-ros-jazzy:local}"
 readonly UPLOAD_IMAGE="${SEGMENTS_UPLOAD_IMAGE:-segment-ai-ros-jazzy:local}"
 readonly ROS_WORKSPACE="${PROJECT_ROOT}/.ros_ws"
@@ -24,6 +40,7 @@ command -v docker >/dev/null 2>&1 || fail "docker is required"
 [[ -r "${UPLOADER}" ]] || fail "multisensor uploader is not readable: ${UPLOADER}"
 [[ -d "${ASSOCIATION_SOURCE}" ]] || fail "association package is missing: ${ASSOCIATION_SOURCE}"
 [[ -r "${ASSOCIATION_SOURCE}/package.xml" ]] || fail "association package.xml is not readable"
+[[ -d "${BAG_ROOT}" ]] || fail "bag root is missing: ${BAG_ROOT}"
 
 PREFLIGHT_ONLY=false
 for argument in "$@"; do
@@ -54,7 +71,11 @@ else
 fi
 
 echo "Upload config:       ${CONFIG_FILE}"
+if [[ -f "${LOCAL_ENV_FILE}" ]]; then
+  echo "Local settings:      ${LOCAL_ENV_FILE}"
+fi
 echo "Association package: ${ASSOCIATION_SOURCE}"
+echo "Bag root:            ${BAG_ROOT}"
 echo "Container image:     ${UPLOAD_IMAGE}"
 
 docker build \
@@ -68,7 +89,8 @@ project_root=$1
 ros_workspace=$2
 config_file=$3
 api_key_file=$4
-shift 4
+bag_root=$5
+shift 5
 
 export HOME=/tmp/segment-ai-wrapper-home
 mkdir -p "${HOME}"
@@ -92,6 +114,7 @@ exec /opt/segments-venv/bin/python \
   "${project_root}/upload_segments_multisensor.py" \
   --config "${config_file}" \
   --api-key-file "${api_key_file}" \
+  --bag-root "${bag_root}" \
   "$@"
 '
 
@@ -101,7 +124,7 @@ DOCKER_ARGUMENTS=(
   --user "$(id -u):$(id -g)"
   --volume "${PROJECT_ROOT}:${PROJECT_ROOT}"
   --volume "${ASSOCIATION_SOURCE}:${ASSOCIATION_SOURCE}:ro"
-  --volume "/mnt/data:/mnt/data:ro"
+  --volume "${BAG_ROOT}:${BAG_ROOT}:ro"
   --volume "${CONFIG_FILE}:${CONFIG_FILE}:ro"
   --workdir "${PROJECT_ROOT}"
 )
@@ -112,4 +135,5 @@ fi
 docker run "${DOCKER_ARGUMENTS[@]}" \
   "${UPLOAD_IMAGE}" \
   bash -lc "${CONTAINER_SCRIPT}" bash \
-  "${PROJECT_ROOT}" "${ROS_WORKSPACE}" "${CONFIG_FILE}" "${API_KEY_FILE}" "$@"
+  "${PROJECT_ROOT}" "${ROS_WORKSPACE}" "${CONFIG_FILE}" "${API_KEY_FILE}" \
+  "${BAG_ROOT}" "$@"

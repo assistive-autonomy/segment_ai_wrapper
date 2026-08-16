@@ -38,8 +38,13 @@ from upload_segments_ros2_mcap import (
     normalize_frame_id,
     normalize_yaw,
     q_normalize,
-    segments_ego_pose,
     yaw_from_quaternion,
+)
+from lidar_deskew import (
+    LIDAR_DESKEW_METHOD,
+    PoseTrajectory,
+    RigidTransform,
+    deskew_pointcloud_to_reference,
 )
 
 
@@ -76,6 +81,7 @@ class AssetFrame:
     asset_key: str
     file_path: Path | None
     bounds: dict[str, float] = field(default_factory=dict)
+    ego_pose: dict[str, Any] | None = None
     url: str | None = None
 
 
@@ -95,6 +101,11 @@ class BagExport:
     class_counts: dict[str, int]
     unique_track_count: int
     tracking_group_offset_ns: int
+    lidar_input_point_counts: dict[str, int]
+    lidar_output_point_counts: dict[str, int]
+    lidar_nonfinite_point_counts: dict[str, int]
+    lidar_extrapolated_point_counts: dict[str, int]
+    lidar_scan_span_ns: dict[str, dict[str, int]]
 
 
 @dataclass(frozen=True)
@@ -117,6 +128,7 @@ class Settings:
     tracking_group_offset_tolerance_ns: int
     tf_topics: tuple[str, ...]
     world_frame: str
+    body_frame: str
     lidars: tuple[Sensor, ...]
     cameras: tuple[Sensor, ...]
     categories: tuple[dict[str, Any], ...]
@@ -126,6 +138,7 @@ class Settings:
     label_status: str
     upload_tf_sidecar: bool
     max_tf_delta_ns: int
+    max_pose_extrapolation_ns: int
     upload_workers: int
     asset_requests_per_second: float
     retries: int
@@ -360,6 +373,9 @@ def load_settings(path: Path) -> Settings:
     asset_requests_per_second = float(upload.get("asset_requests_per_second", 12.0))
     retries = int(upload.get("retries", 8))
     max_tf_delta_ms = float(upload.get("max_tf_delta_ms", 250.0))
+    max_pose_extrapolation_ms = float(
+        upload.get("max_pose_extrapolation_ms", 110.0)
+    )
     tracking_group_offset_tolerance_ms = float(
         rosbag.get("tracking_group_offset_tolerance_ms", 1.0)
     )
@@ -371,6 +387,14 @@ def load_settings(path: Path) -> Settings:
         raise ValueError("upload.retries must be >= 1")
     if max_tf_delta_ms < 0:
         raise ValueError("upload.max_tf_delta_ms must be >= 0")
+    if upload.get("deskew_lidar") is not True:
+        raise ValueError(
+            "upload.deskew_lidar must be true so LiDAR points align with world cuboids"
+        )
+    if max_pose_extrapolation_ms < 0.0 or max_pose_extrapolation_ms > 200.0:
+        raise ValueError(
+            "upload.max_pose_extrapolation_ms must be between 0 and 200"
+        )
     if tracking_group_offset_tolerance_ms <= 0:
         raise ValueError("rosbag.tracking_group_offset_tolerance_ms must be > 0")
 
@@ -393,6 +417,7 @@ def load_settings(path: Path) -> Settings:
         tracking_group_offset_tolerance_ns=int(tracking_group_offset_tolerance_ms * 1_000_000),
         tf_topics=tf_topics,
         world_frame=normalize_frame_id(_text(rosbag.get("world_frame"), "rosbag.world_frame")),
+        body_frame=normalize_frame_id(_text(rosbag.get("body_frame"), "rosbag.body_frame")),
         lidars=lidars,
         cameras=cameras,
         categories=tuple(categories),
@@ -402,6 +427,7 @@ def load_settings(path: Path) -> Settings:
         label_status=label_status,
         upload_tf_sidecar=True,
         max_tf_delta_ns=int(max_tf_delta_ms * 1_000_000),
+        max_pose_extrapolation_ns=int(max_pose_extrapolation_ms * 1_000_000),
         upload_workers=workers,
         asset_requests_per_second=asset_requests_per_second,
         retries=retries,
@@ -607,6 +633,21 @@ def cloud_bounds(points: np.ndarray) -> dict[str, float]:
     }
 
 
+def rigid_ego_pose(transform: RigidTransform) -> dict[str, Any]:
+    """Serialize the exact reference transform used by LiDAR deskewing."""
+    qx, qy, qz, qw = transform.quaternion_xyzw
+    x, y, z = transform.translation
+    return {
+        "position": {"x": float(x), "y": float(y), "z": float(z)},
+        "heading": {
+            "qx": float(qx),
+            "qy": float(qy),
+            "qz": float(qz),
+            "qw": float(qw),
+        },
+    }
+
+
 def marker_annotations(
     message: Any,
     frame_index: int,
@@ -693,6 +734,87 @@ def tf_records(message: Any, topic: str, bag_timestamp_ns: int) -> Iterable[dict
         }
 
 
+def read_deskew_geometry(
+    settings: Settings,
+    mcap: Path,
+    types: dict[str, str],
+) -> tuple[PoseTrajectory, TfBuffer]:
+    """Load the complete FastLIO trajectory and static LiDAR extrinsics."""
+    tf_buffer = TfBuffer()
+    tf_types = {topic: get_message(types[topic]) for topic in settings.tf_topics}
+    poses: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    reader = _reader(mcap)
+    try:
+        while reader.has_next():
+            topic, data, record_ns = reader.read_next()
+            if topic not in tf_types:
+                continue
+            message = deserialize_message(data, tf_types[topic])
+            tf_buffer.add_message(topic, message, int(record_ns))
+            if topic != "/tf":
+                continue
+            for stamped in message.transforms:
+                if (
+                    normalize_frame_id(str(stamped.header.frame_id))
+                    != settings.world_frame
+                    or normalize_frame_id(str(stamped.child_frame_id))
+                    != settings.body_frame
+                ):
+                    continue
+                timestamp_ns = stamp_ns(stamped.header.stamp, int(record_ns))
+                translation = stamped.transform.translation
+                rotation = stamped.transform.rotation
+                position = np.asarray(
+                    (translation.x, translation.y, translation.z), dtype=np.float64
+                )
+                quaternion = np.asarray(
+                    q_normalize(
+                        (
+                            float(rotation.x),
+                            float(rotation.y),
+                            float(rotation.z),
+                            float(rotation.w),
+                        )
+                    ),
+                    dtype=np.float64,
+                )
+                if not np.isfinite(position).all() or not np.isfinite(quaternion).all():
+                    raise RuntimeError(
+                        f"non-finite FastLIO pose at {timestamp_ns}"
+                    )
+                existing = poses.get(timestamp_ns)
+                if existing is not None and (
+                    not np.allclose(existing[0], position, atol=1e-9, rtol=0.0)
+                    or not np.allclose(
+                        abs(float(existing[1] @ quaternion)),
+                        1.0,
+                        atol=1e-9,
+                        rtol=0.0,
+                    )
+                ):
+                    raise RuntimeError(
+                        f"inconsistent FastLIO pose at {timestamp_ns}"
+                    )
+                poses.setdefault(timestamp_ns, (position, quaternion))
+    finally:
+        del reader
+
+    ordered = sorted(poses.items())
+    if len(ordered) < 2:
+        raise RuntimeError(
+            f"fewer than two {settings.world_frame}->{settings.body_frame} "
+            f"FastLIO poses were found in {mcap}"
+        )
+    timestamps = np.asarray([timestamp for timestamp, _pose in ordered], dtype=np.int64)
+    translations = np.asarray([pose[0] for _timestamp, pose in ordered])
+    quaternions = np.asarray([pose[1] for _timestamp, pose in ordered])
+    for index in range(1, len(quaternions)):
+        if float(quaternions[index - 1] @ quaternions[index]) < 0.0:
+            quaternions[index] *= -1.0
+    tf_buffer.sort()
+    return PoseTrajectory(timestamps, translations, quaternions), tf_buffer
+
+
 def export_bag(
     settings: Settings,
     sample_name: str,
@@ -705,6 +827,8 @@ def export_bag(
     print("  Reading association groups...", flush=True)
     groups = read_association_groups(settings, mcap, types)
     group_count = len(groups)
+    print("  Loading FastLIO trajectory for per-point LiDAR deskew...", flush=True)
+    trajectory, geometry_tf_buffer = read_deskew_geometry(settings, mcap, types)
 
     selected: dict[str, dict[int, list[int]]] = {}
     for sensor in settings.lidars:
@@ -733,7 +857,12 @@ def export_bag(
     lidar_occurrence: Counter[str] = Counter()
     camera_occurrence: Counter[str] = Counter()
     track_occurrence = 0
-    converted_first_cloud: set[str] = set()
+    body_from_sensor_by_frame: dict[str, RigidTransform] = {}
+    lidar_input_point_counts: Counter[str] = Counter()
+    lidar_output_point_counts: Counter[str] = Counter()
+    lidar_nonfinite_point_counts: Counter[str] = Counter()
+    lidar_extrapolated_point_counts: Counter[str] = Counter()
+    lidar_scan_spans: dict[str, list[int]] = {}
     tf_buffer = TfBuffer()
     tf_message_counts: Counter[str] = Counter()
     tf_transform_count = 0
@@ -775,19 +904,58 @@ def export_bag(
                 if not frame_id:
                     raise RuntimeError(f"empty PointCloud2 frame_id on {topic} source index {source_index}")
                 actual_stamp = message_stamp_ns(message, int(record_ns))
-                asset_key = f"lidar/{sensor.name}/source_{source_index:06d}.pcd"
+                asset_key = (
+                    f"lidar/{sensor.name}/{LIDAR_DESKEW_METHOD}/"
+                    f"source_{source_index:06d}.pcd"
+                )
                 path = staging / asset_key if write_assets else None
-                bounds: dict[str, float] = {}
-                if write_assets or sensor.name not in converted_first_cloud:
-                    points = pointcloud2_to_xyzi(message)
-                    if not len(points):
-                        raise RuntimeError(f"empty selected PointCloud2 on {topic} source index {source_index}")
-                    bounds = cloud_bounds(points)
-                    converted_first_cloud.add(sensor.name)
-                    if write_assets:
-                        assert path is not None
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        points.astype("<f4", copy=False).tofile(path)
+                body_from_sensor = body_from_sensor_by_frame.get(frame_id)
+                if body_from_sensor is None:
+                    static_pose = geometry_tf_buffer.lookup_pose(
+                        settings.body_frame,
+                        frame_id,
+                        actual_stamp,
+                        settings.max_tf_delta_ns,
+                    )
+                    if static_pose is None or not static_pose.is_static:
+                        raise RuntimeError(
+                            f"cannot resolve a static {settings.body_frame}->{frame_id} "
+                            f"extrinsic for {sensor.name}"
+                        )
+                    body_from_sensor = RigidTransform(
+                        translation=np.asarray(static_pose.translation, dtype=np.float64),
+                        quaternion_xyzw=np.asarray(static_pose.rotation, dtype=np.float64),
+                    )
+                    body_from_sensor_by_frame[frame_id] = body_from_sensor
+                deskewed = deskew_pointcloud_to_reference(
+                    message,
+                    body_from_sensor,
+                    trajectory,
+                    reference_stamp_ns=actual_stamp,
+                    max_extrapolation_ns=settings.max_pose_extrapolation_ns,
+                )
+                points = deskewed.points_xyzi
+                if not len(points):
+                    raise RuntimeError(
+                        f"empty deskewed PointCloud2 on {topic} source index {source_index}"
+                    )
+                bounds = cloud_bounds(points)
+                lidar_input_point_counts[sensor.name] += deskewed.input_point_count
+                lidar_output_point_counts[sensor.name] += len(points)
+                lidar_nonfinite_point_counts[sensor.name] += deskewed.nonfinite_point_count
+                lidar_extrapolated_point_counts[sensor.name] += (
+                    deskewed.extrapolated_point_count
+                )
+                span_limits = lidar_scan_spans.setdefault(
+                    sensor.name, [deskewed.scan_span_ns, deskewed.scan_span_ns]
+                )
+                span_limits[0] = min(span_limits[0], deskewed.scan_span_ns)
+                span_limits[1] = max(span_limits[1], deskewed.scan_span_ns)
+                if write_assets:
+                    assert path is not None
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    points.astype("<f4", copy=False).tofile(path)
+                ego_pose = rigid_ego_pose(deskewed.world_from_reference)
                 for group_index in group_indices:
                     expected_stamp = groups[group_index].lidar_timestamps_ns[topic]
                     if expected_stamp and actual_stamp != expected_stamp:
@@ -802,6 +970,7 @@ def export_bag(
                         asset_key=asset_key,
                         file_path=path,
                         bounds=bounds,
+                        ego_pose=ego_pose,
                     )
                 continue
 
@@ -927,23 +1096,14 @@ def export_bag(
     if any(tf_message_counts[topic] == 0 for topic in settings.tf_topics):
         raise RuntimeError(f"one or more TF topics contain no records: {dict(tf_message_counts)}")
 
-    tf_buffer.sort()
     for sensor in settings.lidars:
         for frame in lidar_frames[sensor.name]:
             assert frame is not None
-            pose = tf_buffer.lookup_pose(
-                settings.world_frame,
-                frame.frame_id,
-                frame.timestamp_ns,
-                settings.max_tf_delta_ns,
-            )
-            if pose is None:
+            if frame.ego_pose is None:
                 raise RuntimeError(
-                    f"cannot resolve {settings.world_frame}->{frame.frame_id} for "
-                    f"{sensor.name} group {frame.group_index} at {frame.timestamp_ns}"
+                    f"deskewed {sensor.name} group {frame.group_index} has no ego pose"
                 )
             frame.url = None
-            setattr(frame, "ego_pose", segments_ego_pose(pose))
 
     print(f"    Scanned {record_count} source messages", flush=True)
     return BagExport(
@@ -961,6 +1121,14 @@ def export_bag(
         class_counts=dict(sorted(class_counts.items())),
         unique_track_count=len(track_classes),
         tracking_group_offset_ns=tracking_group_offset_ns,
+        lidar_input_point_counts=dict(lidar_input_point_counts),
+        lidar_output_point_counts=dict(lidar_output_point_counts),
+        lidar_nonfinite_point_counts=dict(lidar_nonfinite_point_counts),
+        lidar_extrapolated_point_counts=dict(lidar_extrapolated_point_counts),
+        lidar_scan_span_ns={
+            name: {"minimum": limits[0], "maximum": limits[1]}
+            for name, limits in sorted(lidar_scan_spans.items())
+        },
     )
 
 
@@ -968,7 +1136,15 @@ def summarize_export(settings: Settings, result: BagExport) -> None:
     print(f"  Association groups: {len(result.groups)}")
     for sensor in settings.lidars:
         unique_sources = len({item.asset_key for item in result.lidar_frames[sensor.name]})
-        print(f"  LiDAR {sensor.name}: {len(result.lidar_frames[sensor.name])} group frames ({unique_sources} source records)")
+        span = result.lidar_scan_span_ns[sensor.name]
+        print(
+            f"  LiDAR {sensor.name}: {len(result.lidar_frames[sensor.name])} "
+            f"group frames ({unique_sources} source records), "
+            f"{result.lidar_output_point_counts[sensor.name]} deskewed points, "
+            f"scan span {span['minimum'] / 1_000_000:.3f}.."
+            f"{span['maximum'] / 1_000_000:.3f} ms, "
+            f"{result.lidar_extrapolated_point_counts[sensor.name]} extrapolated"
+        )
     for sensor in settings.cameras:
         print(f"  Camera {sensor.name}: {len(result.camera_frames[sensor.name])} JPEG frames")
     annotation_count = sum(len(frame) for frame in result.tracking_frames)
@@ -998,7 +1174,7 @@ def sample_attributes(settings: Settings, result: BagExport, placeholders: bool 
                 "pcd": {"url": url, "type": "binary-xyzi"},
                 "name": f"group_{item.group_index:06d}",
                 "timestamp": str(item.timestamp_ns),
-                "ego_pose": getattr(item, "ego_pose"),
+                "ego_pose": item.ego_pose,
             }
             if settings.include_bounds and item.bounds:
                 frame["bounds"] = item.bounds
@@ -1186,11 +1362,29 @@ def sample_is_verified_prelabel(client: Any, settings: Settings, sample: Any) ->
         raise RuntimeError(f"remote sample sensor task types mismatch for {sample.name}")
 
     metadata = plain(sample.metadata) or {}
+    remote_geometry = str(metadata.get("lidar_geometry", ""))
+    if remote_geometry != LIDAR_DESKEW_METHOD:
+        raise RuntimeError(
+            f"remote sample {sample.name} uses LiDAR geometry "
+            f"{remote_geometry or 'unversioned/raw'!r}, expected "
+            f"{LIDAR_DESKEW_METHOD!r}; delete and recreate that sample"
+        )
     group_count = int(metadata.get("association_group_count", 0))
     if group_count < 1:
         raise RuntimeError(f"remote sample lacks a valid association-group count: {sample.name}")
     if any(len(item.get("attributes", {}).get("frames", [])) != group_count for item in sample_sensors):
         raise RuntimeError(f"remote sample frame counts mismatch for {sample.name}")
+    expected_lidar_names = {item.name for item in settings.lidars}
+    remote_point_counts = {
+        str(name): int(count)
+        for name, count in (metadata.get("lidar_output_point_counts") or {}).items()
+    }
+    if set(remote_point_counts) != expected_lidar_names or any(
+        count <= 0 for count in remote_point_counts.values()
+    ):
+        raise RuntimeError(
+            f"remote sample lacks valid deskewed LiDAR point counts: {sample.name}"
+        )
 
     attributes = plain(label.attributes) or {}
     label_sensors = attributes.get("sensors", [])
@@ -1329,6 +1523,15 @@ def sample_metadata(settings: Settings, result: BagExport, tf_url: str) -> dict[
         "source_mcap_mtime_ns": result.mcap.stat().st_mtime_ns,
         "association_topic": settings.association_topic,
         "association_group_count": len(result.groups),
+        "lidar_geometry": LIDAR_DESKEW_METHOD,
+        "lidar_motion_frame": settings.body_frame,
+        "lidar_point_time_field": "time_stamp",
+        "lidar_pose_extrapolation_limit_ns": settings.max_pose_extrapolation_ns,
+        "lidar_input_point_counts": result.lidar_input_point_counts,
+        "lidar_output_point_counts": result.lidar_output_point_counts,
+        "lidar_nonfinite_point_counts": result.lidar_nonfinite_point_counts,
+        "lidar_extrapolated_point_counts": result.lidar_extrapolated_point_counts,
+        "lidar_scan_span_ns": result.lidar_scan_span_ns,
         "lidar_topics": [item.topic for item in settings.lidars],
         "camera_topics": [item.topic for item in settings.cameras],
         "camera_association_source_topics": {
@@ -1493,6 +1696,12 @@ def parser() -> argparse.ArgumentParser:
         default=Path(__file__).resolve().parent / "config" / "segments_upload.yaml",
     )
     result.add_argument(
+        "--bag-root",
+        type=Path,
+        default=None,
+        help="override rosbag.root from the YAML configuration",
+    )
+    result.add_argument(
         "--api-key-file",
         type=Path,
         default=None,
@@ -1508,6 +1717,8 @@ def main() -> int:
     args = parser().parse_args()
     config_path = args.config.expanduser().resolve()
     settings = load_settings(config_path)
+    if args.bag_root is not None:
+        settings = replace(settings, bag_root=args.bag_root.expanduser().resolve())
     if args.api_key_file is not None:
         settings = replace(settings, api_key_file=args.api_key_file.expanduser().resolve())
     discovered = discover_bags(settings)

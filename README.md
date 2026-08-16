@@ -23,6 +23,17 @@ Four `pointcloud-cuboid-sequence` sensors are uploaded:
 - `lidar_left`: `/sensor/lidar/left/points`
 - `lidar_right`: `/sensor/lidar/right/points`
 
+Every raw LiDAR sweep is motion-compensated point by point before upload. The
+uploader reads the signed nanosecond offsets carried in each point's
+`time_stamp`, interpolates the recorded FastLIO `map -> body` trajectory, and
+rebases the corrected points into the LiDAR frame at the original message
+timestamp. The matching [Segments.ai `ego_pose`](https://docs.segments.ai/reference/sample-types#ego-pose)
+therefore reconstructs the same map-frame
+geometry used by the tracking cuboids, without changing association order or
+source timestamps. A bounded 110 ms constant-motion extrapolation covers only
+the trajectory boundaries at the start or end of a bag; it is recorded in the
+sample metadata together with input/output point counts and scan spans.
+
 Six `image-vector-sequence` sensors are uploaded:
 
 - `camera_fsp_l_bev_detections`: `/bevfusion/cameras/fsp_l/detections/compressed`
@@ -55,27 +66,48 @@ The uploader reads every transform from `/tf` and `/tf_static`. It resolves `map
 
 ## Configuration
 
-The checked-in configuration is [config/segments_upload.yaml](config/segments_upload.yaml). It defines the organization, dataset, bag-discovery root, exact topic set, taxonomy, TF tolerance, upload concurrency, and resumable state/work directories.
-
-The API key is not stored in this repository. On this EIDF VM it must be a single line in:
-
-```text
-/home/eidf150/eidf150/farhad/segments_ai_api_key
-```
-
-Keep the file private:
+The checked-in [segments_upload.yaml](config/segments_upload.yaml) contains the
+shared dataset, topics, taxonomy, validation policy, and EIDF-compatible
+defaults. Machine-specific overrides belong in the ignored
+`config/segments_upload.local.env`, never in `upload.sh`. Create it once on
+each machine:
 
 ```bash
-chmod 600 /home/eidf150/eidf150/farhad/segments_ai_api_key
+cp config/segments_upload.local.env.example \
+  config/segments_upload.local.env
 ```
 
-Do not put the key directly in YAML, logs, shell history, or Git. The YAML contains only the path to the key file.
+Set these five machine-local values in that file:
 
-To use another key-file location with `upload.sh`, set `SEGMENTS_AI_API_KEY_FILE`; the wrapper deliberately rejects a raw `--api-key-file` argument so the selected file is always mounted read-only into the container.
+```bash
+MULTI_LIDAR_CAM_ASSOCIATION_ROOT=/absolute/path/to/multi_lidar_cam_association
+SEGMENTS_AI_API_KEY_FILE=/absolute/path/to/segments_ai_api_key
+SEGMENTS_BAG_ROOT=/absolute/path/to/segment_samples
+SEGMENTS_ROS_BASE_IMAGE=offline-adas-ros-jazzy:local
+SEGMENTS_UPLOAD_IMAGE=segment-ai-ros-jazzy:local
+```
+
+The EIDF paths and image names remain the defaults when the local file is
+absent. Each checkout can keep its own paths and Docker image in the ignored
+local file. Both machines therefore run the same tracked `./upload.sh` without
+conflicting on their local settings.
+
+The API-key file must contain one unquoted line and remain private:
+
+```bash
+chmod 600 /absolute/path/to/segments_ai_api_key
+```
+
+Do not put the key itself in YAML, logs, shell history, or Git. Explicit
+environment variables still override defaults from the local file because the
+example uses shell `:=` default assignments.
 
 ## One-command upload
 
-Prerequisites on the EIDF VM are Docker access, the local `offline-adas-ros-jazzy:local` base image, the `multi_lidar_cam_association` checkout at `/home/eidf150/eidf150/farhad/workspaces/multi_lidar_cam_association`, and network access for the first wrapper-image build and Segments.ai upload. The checked-in Dockerfile installs the pinned Segments.ai SDK; the multisensor uploader is intended to run through `upload.sh`, not directly through `ros2 run`.
+Prerequisites are Docker access, the ROS Jazzy base image selected in the local
+settings, the association package checkout, and network access for the first
+wrapper-image build and Segments.ai upload. The Dockerfile installs the pinned
+Segments.ai SDK; use `upload.sh`, not a direct `ros2 run` invocation.
 
 From this repository:
 
@@ -91,7 +123,9 @@ If a sample with the same name is already present, the uploader verifies it inst
 
 ## Validation commands
 
-Validate every local bag and build the upload payloads without contacting Segments.ai or uploading assets:
+Validate every local bag, including every selected point's deskew geometry,
+and build the upload payloads without contacting Segments.ai or uploading
+assets:
 
 ```bash
 ./upload.sh --preflight-only

@@ -1,3 +1,4 @@
+config/segments_upload.local.env
 config/segments_upload.local.yaml
 *.pyc
 __pycache__/

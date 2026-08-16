@@ -3,6 +3,20 @@ set -Eeuo pipefail
 
 PROJECT_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 readonly PROJECT_ROOT
+
+LOCAL_ENV_FILE=$(realpath -m -- "${SEGMENTS_UPLOAD_LOCAL_ENV:-${PROJECT_ROOT}/config/segments_upload.local.env}")
+readonly LOCAL_ENV_FILE
+if [[ -e "${LOCAL_ENV_FILE}" ]]; then
+  if [[ ! -f "${LOCAL_ENV_FILE}" || ! -r "${LOCAL_ENV_FILE}" ]]; then
+    echo "ERROR: local settings are not a readable file: ${LOCAL_ENV_FILE}" >&2
+    exit 1
+  fi
+  set -a
+  # shellcheck source=/dev/null
+  source "${LOCAL_ENV_FILE}"
+  set +a
+fi
+
 CONFIG_FILE=$(realpath -m -- "${SEGMENTS_UPLOAD_CONFIG:-${PROJECT_ROOT}/config/segments_upload.yaml}")
 readonly CONFIG_FILE
 API_KEY_FILE=$(realpath -m -- "${SEGMENTS_AI_API_KEY_FILE:-/home/eidf150/eidf150/farhad/segments_ai_api_key}")
