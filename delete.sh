@@ -19,7 +19,7 @@ fi
 
 CONFIG_FILE=$(realpath -m -- "${SEGMENTS_UPLOAD_CONFIG:-${PROJECT_ROOT}/config/segments_upload.yaml}")
 readonly CONFIG_FILE
-API_KEY_FILE=$(realpath -m -- "${SEGMENTS_AI_API_KEY_FILE:-/home/eidf150/eidf150/farhad/segments_ai_api_key}")
+API_KEY_FILE=$(realpath -m -- "${SEGMENTS_AI_API_KEY_FILE:-/absolute/path/to/segments_ai_api_key}")
 readonly API_KEY_FILE
 readonly ROS_BASE_IMAGE="${SEGMENTS_ROS_BASE_IMAGE:-offline-adas-ros-jazzy:local}"
 readonly ADMIN_IMAGE="${SEGMENTS_UPLOAD_IMAGE:-segment-ai-ros-jazzy:local}"
@@ -51,10 +51,29 @@ if [[ "${HELP_ONLY}" == false ]]; then
   [[ -r "${API_KEY_FILE}" ]] || fail "Segments.ai API-key file is not readable: ${API_KEY_FILE}"
 fi
 
-docker build \
-  --build-arg "ROS_BASE_IMAGE=${ROS_BASE_IMAGE}" \
-  --tag "${ADMIN_IMAGE}" \
-  "${PROJECT_ROOT}"
+case "${SEGMENTS_REBUILD_IMAGE:-0}" in
+  0)
+    if docker image inspect "${ADMIN_IMAGE}" >/dev/null 2>&1; then
+      echo "Reusing container image: ${ADMIN_IMAGE}"
+    else
+      echo "Container image is missing; building it once: ${ADMIN_IMAGE}"
+      docker build \
+        --build-arg "ROS_BASE_IMAGE=${ROS_BASE_IMAGE}" \
+        --tag "${ADMIN_IMAGE}" \
+        "${PROJECT_ROOT}"
+    fi
+    ;;
+  1)
+    echo "Rebuilding container image: ${ADMIN_IMAGE}"
+    docker build \
+      --build-arg "ROS_BASE_IMAGE=${ROS_BASE_IMAGE}" \
+      --tag "${ADMIN_IMAGE}" \
+      "${PROJECT_ROOT}"
+    ;;
+  *)
+    fail "SEGMENTS_REBUILD_IMAGE must be 0 or 1"
+    ;;
+esac
 
 DOCKER_ARGUMENTS=(
   --rm

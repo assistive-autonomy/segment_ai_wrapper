@@ -6,6 +6,7 @@ import numpy as np
 
 from lidar_deskew import (
     LIDAR_DESKEW_METHOD,
+    STARTUP_POSE_HOLD_METHOD,
     PoseTrajectory,
     RigidTransform,
     deskew_pointcloud_to_reference,
@@ -142,7 +143,11 @@ class TestDeskewPointcloud(unittest.TestCase):
             message, RigidTransform.identity(), trajectory, NANOSECOND, 0
         )
 
-        self.assertEqual(LIDAR_DESKEW_METHOD, "fastlio_per_point_deskew_v1")
+        self.assertEqual(LIDAR_DESKEW_METHOD, "fastlio_per_point_deskew_v2")
+        self.assertEqual(
+            STARTUP_POSE_HOLD_METHOD,
+            "stationary_fastlio_bootstrap_hold_v1",
+        )
         np.testing.assert_allclose(
             result.points_xyzi,
             ((1.0, 0.0, 0.0, 1.0), (1.5, 0.0, 0.0, 2.0), (2.0, 0.0, 0.0, 3.0)),
@@ -232,6 +237,9 @@ class TestDeskewPointcloud(unittest.TestCase):
 
         self.assertEqual(result.extrapolated_point_count, 1)
         self.assertTrue(result.reference_pose_extrapolated)
+        self.assertEqual(result.startup_held_point_count, 0)
+        self.assertFalse(result.startup_reference_held)
+        self.assertEqual(result.startup_hold_max_ns, 0)
         np.testing.assert_allclose(
             result.points_xyzi[:, :3], ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0)), atol=1e-6
         )
@@ -242,6 +250,83 @@ class TestDeskewPointcloud(unittest.TestCase):
                 trajectory,
                 NANOSECOND - 50_000_000,
                 49_999_999,
+            )
+
+    def test_holds_only_stationary_fastlio_startup_beyond_normal_limit(self):
+        message = _cloud(
+            (0, 100_000_000),
+            ((1.0, 0.0, 0.0), (2.0, 0.0, 0.0)),
+            stamp_ns=NANOSECOND - 128_000_000,
+        )
+
+        result = deskew_pointcloud_to_reference(
+            message,
+            RigidTransform.identity(),
+            _trajectory(),
+            NANOSECOND - 128_000_000,
+            110_000_000,
+            max_startup_hold_ns=150_000_000,
+        )
+
+        np.testing.assert_allclose(
+            result.points_xyzi[:, :3],
+            ((1.0, 0.0, 0.0), (2.0, 0.0, 0.0)),
+            atol=1e-6,
+        )
+        self.assertEqual(result.extrapolated_point_count, 2)
+        self.assertEqual(result.startup_held_point_count, 2)
+        self.assertTrue(result.startup_reference_held)
+        self.assertEqual(result.startup_hold_max_ns, 128_000_000)
+
+    def test_rejects_startup_hold_beyond_its_separate_limit(self):
+        message = _cloud(
+            (0, 100_000_000),
+            ((0.0, 0.0, 0.0),) * 2,
+            stamp_ns=NANOSECOND - 128_000_000,
+        )
+        with self.assertRaisesRegex(ValueError, "max_startup_hold_ns=127999999"):
+            deskew_pointcloud_to_reference(
+                message,
+                RigidTransform.identity(),
+                _trajectory(),
+                NANOSECOND - 128_000_000,
+                110_000_000,
+                max_startup_hold_ns=127_999_999,
+            )
+
+    def test_rejects_startup_hold_when_initial_poses_move(self):
+        message = _cloud(
+            (0, 100_000_000),
+            ((0.0, 0.0, 0.0),) * 2,
+            stamp_ns=NANOSECOND - 128_000_000,
+        )
+        trajectory = _trajectory(
+            translations=((0.0, 0.0, 0.0), (0.01, 0.0, 0.0))
+        )
+        with self.assertRaisesRegex(ValueError, "first two FastLIO poses are not stationary"):
+            deskew_pointcloud_to_reference(
+                message,
+                RigidTransform.identity(),
+                trajectory,
+                NANOSECOND - 128_000_000,
+                110_000_000,
+                max_startup_hold_ns=150_000_000,
+            )
+
+    def test_startup_hold_does_not_relax_trailing_extrapolation(self):
+        message = _cloud(
+            (0, 120_000_000),
+            ((0.0, 0.0, 0.0),) * 2,
+            stamp_ns=NANOSECOND + 100_000_000,
+        )
+        with self.assertRaisesRegex(ValueError, "follows.*120000000 ns"):
+            deskew_pointcloud_to_reference(
+                message,
+                RigidTransform.identity(),
+                _trajectory(),
+                NANOSECOND + 100_000_000,
+                110_000_000,
+                max_startup_hold_ns=150_000_000,
             )
 
     def test_rejects_scan_span_and_unsupported_layout(self):

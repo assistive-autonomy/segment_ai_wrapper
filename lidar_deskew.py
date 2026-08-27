@@ -19,7 +19,8 @@ from typing import Any
 import numpy as np
 
 
-LIDAR_DESKEW_METHOD = "fastlio_per_point_deskew_v1"
+LIDAR_DESKEW_METHOD = "fastlio_per_point_deskew_v2"
+STARTUP_POSE_HOLD_METHOD = "stationary_fastlio_bootstrap_hold_v1"
 
 _POINT_FIELD_DTYPES = {
     1: "i1",
@@ -178,6 +179,23 @@ class PoseTrajectory:
     def last_stamp_ns(self) -> int:
         return int(self.stamps_ns[-1])
 
+    def has_stationary_start(
+        self,
+        translation_tolerance: float = 1e-6,
+        quaternion_dot_tolerance: float = 1e-9,
+    ) -> bool:
+        """Whether the first two poses support a constant startup hold."""
+        translation_delta = float(
+            np.linalg.norm(self.translations[1] - self.translations[0])
+        )
+        quaternion_dot = abs(
+            float(self.quaternions_xyzw[0] @ self.quaternions_xyzw[1])
+        )
+        return (
+            translation_delta <= float(translation_tolerance)
+            and 1.0 - quaternion_dot <= float(quaternion_dot_tolerance)
+        )
+
     def _validate_stamps(
         self, stamps_ns: np.ndarray, max_extrapolation_ns: int
     ) -> None:
@@ -189,14 +207,16 @@ class PoseTrajectory:
         first = int(stamps_ns.min())
         last = int(stamps_ns.max())
         if first < self.first_stamp_ns - maximum:
+            required = self.first_stamp_ns - first
             raise ValueError(
-                "trajectory request precedes the available poses by more than "
-                "max_extrapolation_ns"
+                "trajectory request precedes the available poses by "
+                f"{required} ns, exceeding max_extrapolation_ns={maximum}"
             )
         if last > self.last_stamp_ns + maximum:
+            required = last - self.last_stamp_ns
             raise ValueError(
-                "trajectory request follows the available poses by more than "
-                "max_extrapolation_ns"
+                "trajectory request follows the available poses by "
+                f"{required} ns, exceeding max_extrapolation_ns={maximum}"
             )
 
     def _interpolation_indices(self, stamps_ns: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -329,6 +349,9 @@ class DeskewedPointCloud:
     nonfinite_point_count: int
     extrapolated_point_count: int
     reference_pose_extrapolated: bool
+    startup_held_point_count: int
+    startup_reference_held: bool
+    startup_hold_max_ns: int
 
     def __post_init__(self) -> None:
         points = np.asarray(self.points_xyzi, dtype=np.float32)
@@ -385,6 +408,7 @@ def deskew_pointcloud_to_reference(
     reference_stamp_ns: int,
     max_extrapolation_ns: int,
     scan_offset_limit_ns: int = 200_000_000,
+    max_startup_hold_ns: int = 0,
 ) -> DeskewedPointCloud:
     """Deskew a PointCloud2 into its sensor frame at ``reference_stamp_ns``."""
     if not isinstance(body_from_sensor, RigidTransform):
@@ -445,17 +469,52 @@ def deskew_pointcloud_to_reference(
     selected_acquisition_ns = acquisition_ns[finite]
 
     maximum = int(max_extrapolation_ns)
+    startup_maximum = int(max_startup_hold_ns)
+    if startup_maximum < 0:
+        raise ValueError("max_startup_hold_ns cannot be negative")
+
+    def sampling_stamps(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        requested = np.asarray(values, dtype=np.int64)
+        held = np.zeros(requested.shape, dtype=bool)
+        if requested.size:
+            leading_required = max(
+                0, trajectory.first_stamp_ns - int(requested.min())
+            )
+            if leading_required > maximum:
+                if leading_required > startup_maximum:
+                    raise ValueError(
+                        "trajectory request precedes the available poses by "
+                        f"{leading_required} ns, exceeding both "
+                        f"max_extrapolation_ns={maximum} and "
+                        f"max_startup_hold_ns={startup_maximum}"
+                    )
+                if not trajectory.has_stationary_start():
+                    raise ValueError(
+                        "trajectory request needs the startup pose hold, but "
+                        "the first two FastLIO poses are not stationary"
+                    )
+                held = requested < trajectory.first_stamp_ns
+                requested = requested.copy()
+                requested[held] = trajectory.first_stamp_ns
+        trajectory._validate_stamps(requested, maximum)
+        return requested, held
+
     # Validate all acquisition poses and the re-expression pose before doing
-    # the relatively expensive point transformation.
-    trajectory._validate_stamps(selected_acquisition_ns, maximum)
-    trajectory._validate_stamps(
-        np.asarray((int(reference_stamp_ns),), dtype=np.int64), maximum
+    # the relatively expensive point transformation. A separately bounded
+    # stationary hold covers only FastLIO's pre-trajectory bootstrap interval.
+    sampled_acquisition_ns, startup_held = sampling_stamps(
+        selected_acquisition_ns
+    )
+    sampled_reference_ns, startup_reference_held_mask = sampling_stamps(
+        np.asarray((int(reference_stamp_ns),), dtype=np.int64)
     )
     points_body = body_from_sensor.apply(selected_xyz)
     points_map = trajectory.transform_points(
-        points_body, selected_acquisition_ns, maximum
+        points_body, sampled_acquisition_ns, maximum
     )
-    map_from_body_reference = trajectory.sample_pose(int(reference_stamp_ns), maximum)
+    map_from_body_reference = trajectory.sample_pose(
+        int(sampled_reference_ns[0]), maximum
+    )
     map_from_sensor_reference = map_from_body_reference.compose(body_from_sensor)
     points_reference = map_from_sensor_reference.inverse().apply(points_map)
 
@@ -473,6 +532,18 @@ def deskew_pointcloud_to_reference(
         <= int(reference_stamp_ns)
         <= trajectory.last_stamp_ns
     )
+    startup_hold_depths = (
+        trajectory.first_stamp_ns - selected_acquisition_ns[startup_held]
+    )
+    startup_reference_held = bool(startup_reference_held_mask[0])
+    startup_hold_max_ns = max(
+        int(startup_hold_depths.max()) if startup_hold_depths.size else 0,
+        (
+            trajectory.first_stamp_ns - int(reference_stamp_ns)
+            if startup_reference_held
+            else 0
+        ),
+    )
     return DeskewedPointCloud(
         points_xyzi=points_xyzi,
         world_from_reference=map_from_sensor_reference,
@@ -485,4 +556,7 @@ def deskew_pointcloud_to_reference(
         nonfinite_point_count=int(count - len(points_xyzi)),
         extrapolated_point_count=extrapolated_points,
         reference_pose_extrapolated=reference_extrapolated,
+        startup_held_point_count=int(np.count_nonzero(startup_held)),
+        startup_reference_held=startup_reference_held,
+        startup_hold_max_ns=startup_hold_max_ns,
     )

@@ -1,7 +1,7 @@
 segments_ai:
   # Keep the credential outside the repository. The file must contain only the
   # API key; upload.sh mounts this exact file read-only in the container.
-  api_key_file: "/home/eidf150/eidf150/farhad/segments_ai_api_key"
+  api_key_file: "/absolute/path/to/segments_ai_api_key"
   organization: "UniversityofEdinburgh"
   dataset: "segment_samples"
   task_type: "multisensor-sequence"
@@ -10,13 +10,13 @@ segments_ai:
   labelset: "ground-truth"
   create_dataset: true
   dataset_description: >-
-    EIDF multisensor sequences containing four associated LiDAR streams, six
-    camera views with BEV detections rendered into the images, map-frame 3D
-    tracking cuboids, and the complete ROS TF stream.
+    EIDF multisensor sequences containing four associated LiDAR streams, eight
+    association-selected original camera views with native calibration,
+    map-frame 3D tracking cuboids, and the complete ROS TF stream.
 
 rosbag:
-  # Each matching child directory is uploaded as one multisensor sequence.
-  root: "/mnt/data/test_data/output/segment_samples"
+  # Every matching directory anywhere below this root is one sequence.
+  root: "/absolute/path/to/annotation_output_root"
   bag_glob: "*_fastlio_associated_bev_tracked"
   association_topic: "/multi_lidar_cam_association/groups"
   tracking_boxes_topic: "/bevfusion/tracks"
@@ -42,27 +42,51 @@ sensors:
     - name: "lidar_right"
       topic: "/sensor/lidar/right/points"
 
-  # These topics already contain the projected BEV boxes and class/score text
-  # in the JPEG pixels. The editable prelabels are the map-frame 3D cuboids.
+  # Original rectified JPEGs are selected by AssociationGroup source index.
+  # CameraInfo.P supplies rectified intrinsics; TF supplies camera-to-LiDAR
+  # extrinsics. The same asset is used in the image sequence and in every
+  # LiDAR frame's calibrated-images overlay.
   cameras:
-    - name: "camera_fsp_l_bev_detections"
-      topic: "/bevfusion/cameras/fsp_l/detections/compressed"
-      association_source_topic: "/sensor/camera/fsp_l/image_rect_color/compressed"
-    - name: "camera_rsp_l_bev_detections"
-      topic: "/bevfusion/cameras/rsp_l/detections/compressed"
-      association_source_topic: "/sensor/camera/rsp_l/image_rect_color/compressed"
-    - name: "camera_lspf_r_bev_detections"
-      topic: "/bevfusion/cameras/lspf_r/detections/compressed"
-      association_source_topic: "/sensor/camera/lspf_r/image_rect_color/compressed"
-    - name: "camera_lspr_l_bev_detections"
-      topic: "/bevfusion/cameras/lspr_l/detections/compressed"
-      association_source_topic: "/sensor/camera/lspr_l/image_rect_color/compressed"
-    - name: "camera_rspf_l_bev_detections"
-      topic: "/bevfusion/cameras/rspf_l/detections/compressed"
-      association_source_topic: "/sensor/camera/rspf_l/image_rect_color/compressed"
-    - name: "camera_rspr_r_bev_detections"
-      topic: "/bevfusion/cameras/rspr_r/detections/compressed"
-      association_source_topic: "/sensor/camera/rspr_r/image_rect_color/compressed"
+    - name: "camera_fsp_l"
+      topic: "/sensor/camera/fsp_l/image_rect_color/compressed"
+      camera_info_topic: "/sensor/camera/fsp_l/camera_info"
+      row: 0
+      col: 1
+    - name: "camera_fsp_r"
+      topic: "/sensor/camera/fsp_r/image_rect_color/compressed"
+      camera_info_topic: "/sensor/camera/fsp_r/camera_info"
+      row: 0
+      col: 2
+    - name: "camera_rsp_l"
+      topic: "/sensor/camera/rsp_l/image_rect_color/compressed"
+      camera_info_topic: "/sensor/camera/rsp_l/camera_info"
+      row: 1
+      col: 1
+    - name: "camera_rsp_r"
+      topic: "/sensor/camera/rsp_r/image_rect_color/compressed"
+      camera_info_topic: "/sensor/camera/rsp_r/camera_info"
+      row: 1
+      col: 2
+    - name: "camera_lspf_r"
+      topic: "/sensor/camera/lspf_r/image_rect_color/compressed"
+      camera_info_topic: "/sensor/camera/lspf_r/camera_info"
+      row: 0
+      col: 0
+    - name: "camera_lspr_l"
+      topic: "/sensor/camera/lspr_l/image_rect_color/compressed"
+      camera_info_topic: "/sensor/camera/lspr_l/camera_info"
+      row: 1
+      col: 0
+    - name: "camera_rspf_l"
+      topic: "/sensor/camera/rspf_l/image_rect_color/compressed"
+      camera_info_topic: "/sensor/camera/rspf_l/camera_info"
+      row: 0
+      col: 3
+    - name: "camera_rspr_r"
+      topic: "/sensor/camera/rspr_r/image_rect_color/compressed"
+      camera_info_topic: "/sensor/camera/rspr_r/camera_info"
+      row: 1
+      col: 3
 
 # These IDs match the ten classes emitted by the BEVFusion/tracking pipeline.
 # Every class remains distinct in Segments.ai and every object has an instance.
@@ -125,7 +149,11 @@ upload:
   # The raw sweeps span about 100 ms. Transform every point with its own
   # FastLIO pose before uploading so map-frame cuboids align with the cloud.
   deskew_lidar: true
+  # Normal leading/trailing constant-motion extrapolation remains bounded.
   max_pose_extrapolation_ms: 110.0
+  # FAST_LIO stamps its first pose at the top-scan end. At startup only, hold
+  # that pose for an earlier side-LiDAR scan if the first two poses are static.
+  max_startup_pose_hold_ms: 150.0
   include_bounds: true
   upload_labels: true
   label_status: "prelabeled"

@@ -2,15 +2,18 @@
 """Upload associated offline-ADAS bags as Segments.ai multisensor sequences.
 
 AssociationGroup source indices are the synchronization contract.  Each bag
-directory becomes one sample containing four point-cloud sequences, six JPEG
-sequences, map-frame tracking cuboids, and a complete semantic JSONL export of
-every /tf and /tf_static TransformStamped record.
+directory becomes one sample containing four point-cloud sequences, eight JPEG
+sequences of original rectified images, native CameraInfo/TF calibration on
+every LiDAR frame, map-frame tracking cuboids, and a complete semantic JSONL
+export of every /tf and /tf_static TransformStamped record.
 """
 
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -42,6 +45,7 @@ from upload_segments_ros2_mcap import (
 )
 from lidar_deskew import (
     LIDAR_DESKEW_METHOD,
+    STARTUP_POSE_HOLD_METHOD,
     PoseTrajectory,
     RigidTransform,
     deskew_pointcloud_to_reference,
@@ -50,18 +54,23 @@ from lidar_deskew import (
 
 EXPECTED_LIDAR_TYPE = "sensor_msgs/msg/PointCloud2"
 EXPECTED_CAMERA_TYPE = "sensor_msgs/msg/CompressedImage"
+EXPECTED_CAMERA_INFO_TYPE = "sensor_msgs/msg/CameraInfo"
 EXPECTED_TRACK_TYPE = "visualization_msgs/msg/MarkerArray"
 EXPECTED_GROUP_TYPE = "multi_lidar_cam_association/msg/AssociationGroup"
 EXPECTED_TF_TYPE = "tf2_msgs/msg/TFMessage"
 ASSET_LIMIT_BYTES = 100 * 1024 * 1024
 TRACK_NAMESPACE = re.compile(r"^bevfusion_tracking/([^/]+)/fill$")
+CAMERA_GEOMETRY_METHOD = "ros_rectified_camera_info_tf_v1"
+UPLOAD_PROFILE = "associated_multisensor_original_8camera_v4"
 
 
 @dataclass(frozen=True)
 class Sensor:
     name: str
     topic: str
-    association_source_topic: str | None = None
+    camera_info_topic: str | None = None
+    row: int | None = None
+    col: int | None = None
 
 
 @dataclass(frozen=True)
@@ -70,7 +79,21 @@ class GroupFrame:
     timestamp_ns: int
     lidar_source_indices: dict[str, int]
     lidar_timestamps_ns: dict[str, int]
+    camera_source_indices: dict[str, int]
     camera_timestamps_ns: dict[str, int]
+
+
+@dataclass(frozen=True)
+class CameraCalibration:
+    frame_id: str
+    width: int
+    height: int
+    intrinsic_matrix: tuple[tuple[float, float, float], ...]
+    source_distortion_model: str
+    source_distortion_coefficients: tuple[float, ...]
+    rectification_matrix: tuple[tuple[float, float, float], ...]
+    raw_from_rectified_translation: tuple[float, float, float]
+    raw_from_rectified_rotation: tuple[float, float, float, float]
 
 
 @dataclass
@@ -82,6 +105,8 @@ class AssetFrame:
     file_path: Path | None
     bounds: dict[str, float] = field(default_factory=dict)
     ego_pose: dict[str, Any] | None = None
+    width: int | None = None
+    height: int | None = None
     url: str | None = None
 
 
@@ -93,6 +118,8 @@ class BagExport:
     groups: list[GroupFrame]
     lidar_frames: dict[str, list[AssetFrame]]
     camera_frames: dict[str, list[AssetFrame]]
+    camera_calibrations: dict[str, CameraCalibration]
+    camera_extrinsics: dict[str, dict[str, dict[str, Any]]]
     tracking_frames: list[list[dict[str, Any]]]
     tf_sidecar: Path | None
     tf_message_counts: dict[str, int]
@@ -105,6 +132,9 @@ class BagExport:
     lidar_output_point_counts: dict[str, int]
     lidar_nonfinite_point_counts: dict[str, int]
     lidar_extrapolated_point_counts: dict[str, int]
+    lidar_startup_held_point_counts: dict[str, int]
+    lidar_startup_held_reference_counts: dict[str, int]
+    lidar_startup_hold_max_ns: dict[str, int]
     lidar_scan_span_ns: dict[str, dict[str, int]]
 
 
@@ -139,6 +169,7 @@ class Settings:
     upload_tf_sidecar: bool
     max_tf_delta_ns: int
     max_pose_extrapolation_ns: int
+    max_startup_pose_hold_ns: int
     upload_workers: int
     asset_requests_per_second: float
     retries: int
@@ -167,10 +198,22 @@ class Manifest:
                     f"source MCAP changed since upload state was created: {path}; "
                     "move the state file aside before uploading the replacement bag"
                 )
+            if data.get("upload_profile") != UPLOAD_PROFILE:
+                # Asset keys for original images are source-indexed and cannot
+                # collide with the previous rendered-camera keys. Keep valid
+                # LiDAR/TF checkpoints, but do not carry completion state into
+                # the new sample contract.
+                data["version"] = 2
+                data["upload_profile"] = UPLOAD_PROFILE
+                data.pop("sample_uuid", None)
+                data.pop("prelabel_verified", None)
+                self.data = data
+                self._write()
             self.data = data
         else:
             self.data = {
-                "version": 1,
+                "version": 2,
+                "upload_profile": UPLOAD_PROFILE,
                 "sample_name": sample_name,
                 "source": fingerprint,
                 "assets": {},
@@ -264,26 +307,31 @@ def _parse_sensors(
     value: Any,
     path: str,
     expected_count: int,
-    require_association_source: bool = False,
+    camera: bool = False,
 ) -> tuple[Sensor, ...]:
     result: list[Sensor] = []
     for index, item in enumerate(_list(value, path)):
         sensor = _mapping(item, f"{path}[{index}]")
-        association_source = sensor.get("association_source_topic")
-        if require_association_source:
-            association_source = _text(
-                association_source,
-                f"{path}[{index}].association_source_topic",
+        camera_info_topic: str | None = None
+        row: int | None = None
+        col: int | None = None
+        if camera:
+            camera_info_topic = _text(
+                sensor.get("camera_info_topic"),
+                f"{path}[{index}].camera_info_topic",
             )
-        elif association_source is not None:
-            association_source = _text(
-                association_source,
-                f"{path}[{index}].association_source_topic",
-            )
+            row = int(sensor.get("row"))
+            col = int(sensor.get("col"))
+            if row not in (0, 1) or col not in (0, 1, 2, 3):
+                raise ValueError(
+                    f"{path}[{index}] row/col must select a cell in the 2x4 camera grid"
+                )
         result.append(Sensor(
             name=_text(sensor.get("name"), f"{path}[{index}].name"),
             topic=_text(sensor.get("topic"), f"{path}[{index}].topic"),
-            association_source_topic=association_source,
+            camera_info_topic=camera_info_topic,
+            row=row,
+            col=col,
         ))
     if len(result) != expected_count:
         raise ValueError(f"{path} must define exactly {expected_count} sensors")
@@ -291,9 +339,13 @@ def _parse_sensors(
         raise ValueError(f"{path} contains duplicate sensor names")
     if len({item.topic for item in result}) != len(result):
         raise ValueError(f"{path} contains duplicate topics")
-    association_sources = [item.association_source_topic for item in result if item.association_source_topic]
-    if len(set(association_sources)) != len(association_sources):
-        raise ValueError(f"{path} contains duplicate association source topics")
+    if camera:
+        info_topics = [item.camera_info_topic for item in result]
+        if len(set(info_topics)) != len(info_topics):
+            raise ValueError(f"{path} contains duplicate CameraInfo topics")
+        grid = {(item.row, item.col) for item in result}
+        if grid != {(row, col) for row in range(2) for col in range(4)}:
+            raise ValueError(f"{path} must fill every cell in the 2x4 camera grid exactly once")
     return tuple(result)
 
 
@@ -322,12 +374,7 @@ def load_settings(path: Path) -> Settings:
         raise ValueError("segments_ai.enable_3d_cuboid_rotation must be true")
 
     lidars = _parse_sensors(sensors.get("lidars"), "sensors.lidars", 4)
-    cameras = _parse_sensors(
-        sensors.get("cameras"),
-        "sensors.cameras",
-        6,
-        require_association_source=True,
-    )
+    cameras = _parse_sensors(sensors.get("cameras"), "sensors.cameras", 8, camera=True)
     if {item.name for item in lidars} & {item.name for item in cameras}:
         raise ValueError("LiDAR and camera sensor names must be globally unique")
 
@@ -373,8 +420,9 @@ def load_settings(path: Path) -> Settings:
     asset_requests_per_second = float(upload.get("asset_requests_per_second", 12.0))
     retries = int(upload.get("retries", 8))
     max_tf_delta_ms = float(upload.get("max_tf_delta_ms", 250.0))
-    max_pose_extrapolation_ms = float(
-        upload.get("max_pose_extrapolation_ms", 110.0)
+    max_pose_extrapolation_ms = float(upload.get("max_pose_extrapolation_ms", 110.0))
+    max_startup_pose_hold_ms = float(
+        upload.get("max_startup_pose_hold_ms", 150.0)
     )
     tracking_group_offset_tolerance_ms = float(
         rosbag.get("tracking_group_offset_tolerance_ms", 1.0)
@@ -394,6 +442,14 @@ def load_settings(path: Path) -> Settings:
     if max_pose_extrapolation_ms < 0.0 or max_pose_extrapolation_ms > 200.0:
         raise ValueError(
             "upload.max_pose_extrapolation_ms must be between 0 and 200"
+        )
+    if (
+        max_startup_pose_hold_ms < max_pose_extrapolation_ms
+        or max_startup_pose_hold_ms > 200.0
+    ):
+        raise ValueError(
+            "upload.max_startup_pose_hold_ms must be at least "
+            "max_pose_extrapolation_ms and no more than 200"
         )
     if tracking_group_offset_tolerance_ms <= 0:
         raise ValueError("rosbag.tracking_group_offset_tolerance_ms must be > 0")
@@ -428,6 +484,7 @@ def load_settings(path: Path) -> Settings:
         upload_tf_sidecar=True,
         max_tf_delta_ns=int(max_tf_delta_ms * 1_000_000),
         max_pose_extrapolation_ns=int(max_pose_extrapolation_ms * 1_000_000),
+        max_startup_pose_hold_ns=int(max_startup_pose_hold_ms * 1_000_000),
         upload_workers=workers,
         asset_requests_per_second=asset_requests_per_second,
         retries=retries,
@@ -451,12 +508,48 @@ def read_api_key(path: Path) -> str:
 def discover_bags(settings: Settings) -> list[tuple[str, Path, Path]]:
     if not settings.bag_root.is_dir():
         raise FileNotFoundError(f"bag root does not exist: {settings.bag_root}")
-    bag_dirs = sorted(item.resolve() for item in settings.bag_root.glob(settings.bag_glob) if item.is_dir())
+    pattern = settings.bag_glob
+    if not pattern or pattern in {".", ".."} or "/" in pattern or "\\" in pattern:
+        raise ValueError("rosbag.bag_glob must be a directory-name pattern, not a path")
+
+    root = settings.bag_root.resolve(strict=True)
+    candidates: list[Path] = []
+    for current, directory_names, _ in os.walk(
+        root,
+        topdown=True,
+        followlinks=False,
+    ):
+        current_path = Path(current)
+        searchable: list[str] = []
+        for name in sorted(directory_names):
+            path = current_path / name
+            if name.startswith(".") or path.is_symlink():
+                continue
+            if fnmatch.fnmatchcase(name, pattern):
+                candidates.append(path)
+                # A complete bag is a leaf input. Do not discover anything
+                # staged or copied below it as another sample.
+                continue
+            searchable.append(name)
+        directory_names[:] = searchable
+
+    bag_dirs = sorted(
+        (item.resolve(strict=True) for item in candidates),
+        key=lambda item: item.relative_to(root).as_posix(),
+    )
     if not bag_dirs:
-        raise RuntimeError(f"no bag directories match {settings.bag_root / settings.bag_glob}")
+        raise RuntimeError(
+            f"no bag directories match recursively below {root}: {pattern}"
+        )
+    if len(set(bag_dirs)) != len(bag_dirs):
+        raise RuntimeError("the recursive bag search resolved one directory more than once")
     discovered: list[tuple[str, Path, Path]] = []
     for bag_dir in bag_dirs:
-        mcaps = sorted(bag_dir.glob("*.mcap"))
+        mcaps = sorted(
+            item
+            for item in bag_dir.iterdir()
+            if item.is_file() and not item.is_symlink() and item.suffix == ".mcap"
+        )
         if len(mcaps) != 1:
             raise RuntimeError(f"expected exactly one MCAP in {bag_dir}, found {len(mcaps)}")
         discovered.append((bag_dir.name, bag_dir, mcaps[0].resolve()))
@@ -488,6 +581,11 @@ def validate_topics(settings: Settings, mcap: Path) -> dict[str, str]:
         settings.tracking_topic: EXPECTED_TRACK_TYPE,
         **{item.topic: EXPECTED_LIDAR_TYPE for item in settings.lidars},
         **{item.topic: EXPECTED_CAMERA_TYPE for item in settings.cameras},
+        **{
+            item.camera_info_topic: EXPECTED_CAMERA_INFO_TYPE
+            for item in settings.cameras
+            if item.camera_info_topic is not None
+        },
         **{item: EXPECTED_TF_TYPE for item in settings.tf_topics},
     }
     missing = sorted(set(expected) - set(actual))
@@ -517,10 +615,7 @@ def read_association_groups(settings: Settings, mcap: Path, types: dict[str, str
     reader = _reader(mcap)
     group_type = get_message(types[settings.association_topic])
     lidar_topics = {item.topic for item in settings.lidars}
-    camera_topics = {
-        item.association_source_topic for item in settings.cameras
-        if item.association_source_topic is not None
-    }
+    camera_topics = {item.topic for item in settings.cameras}
     groups: list[GroupFrame] = []
     while reader.has_next():
         topic, data, record_ns = reader.read_next()
@@ -544,6 +639,10 @@ def read_association_groups(settings: Settings, mcap: Path, types: dict[str, str
                 timestamp_ns=message_stamp_ns(message, int(record_ns)),
                 lidar_source_indices={topic: int(by_topic[topic].source_topic_index) for topic in lidar_topics},
                 lidar_timestamps_ns={topic: stamp_ns(by_topic[topic].stamp) for topic in lidar_topics},
+                camera_source_indices={
+                    topic: int(cameras_by_topic[topic].source_topic_index)
+                    for topic in camera_topics
+                },
                 camera_timestamps_ns={
                     topic: stamp_ns(cameras_by_topic[topic].stamp)
                     for topic in camera_topics
@@ -560,7 +659,236 @@ def read_association_groups(settings: Settings, mcap: Path, types: dict[str, str
             "association groups must be in physical order with contiguous IDs starting at zero; "
             f"got first/last IDs {actual_ids[0]}/{actual_ids[-1]}"
         )
+    for topic in sorted(lidar_topics | camera_topics):
+        if topic in lidar_topics:
+            indices = [item.lidar_source_indices[topic] for item in groups]
+        else:
+            indices = [item.camera_source_indices[topic] for item in groups]
+        if any(index < 0 for index in indices):
+            raise RuntimeError(f"association groups contain a negative source index for {topic}")
+        if any(current < previous for previous, current in zip(indices, indices[1:])):
+            raise RuntimeError(
+                f"association source indices must be nondecreasing for {topic}"
+            )
     return groups
+
+
+def source_index_groups(
+    groups: list[GroupFrame],
+    topic: str,
+    source_kind: str,
+) -> dict[int, list[int]]:
+    """Map one physical source record to every association group selecting it."""
+    if source_kind == "lidar":
+        values = [item.lidar_source_indices[topic] for item in groups]
+    elif source_kind == "camera":
+        values = [item.camera_source_indices[topic] for item in groups]
+    else:
+        raise ValueError("source_kind must be 'lidar' or 'camera'")
+    result: dict[int, list[int]] = defaultdict(list)
+    for group_index, source_index in enumerate(values):
+        if source_index < 0:
+            raise RuntimeError(f"negative {source_kind} source index for {topic}")
+        result[source_index].append(group_index)
+    return dict(result)
+
+
+def _rotation_matrix_to_quaternion(matrix: np.ndarray) -> tuple[float, float, float, float]:
+    value = np.asarray(matrix, dtype=np.float64)
+    if value.shape != (3, 3) or not np.isfinite(value).all():
+        raise ValueError("rotation matrix must be a finite 3x3 matrix")
+    trace = float(np.trace(value))
+    if trace > 0.0:
+        scale = math.sqrt(trace + 1.0) * 2.0
+        quaternion = (
+            (value[2, 1] - value[1, 2]) / scale,
+            (value[0, 2] - value[2, 0]) / scale,
+            (value[1, 0] - value[0, 1]) / scale,
+            0.25 * scale,
+        )
+    else:
+        diagonal = np.diag(value)
+        axis = int(np.argmax(diagonal))
+        if axis == 0:
+            scale = math.sqrt(1.0 + value[0, 0] - value[1, 1] - value[2, 2]) * 2.0
+            quaternion = (
+                0.25 * scale,
+                (value[0, 1] + value[1, 0]) / scale,
+                (value[0, 2] + value[2, 0]) / scale,
+                (value[2, 1] - value[1, 2]) / scale,
+            )
+        elif axis == 1:
+            scale = math.sqrt(1.0 + value[1, 1] - value[0, 0] - value[2, 2]) * 2.0
+            quaternion = (
+                (value[0, 1] + value[1, 0]) / scale,
+                0.25 * scale,
+                (value[1, 2] + value[2, 1]) / scale,
+                (value[0, 2] - value[2, 0]) / scale,
+            )
+        else:
+            scale = math.sqrt(1.0 + value[2, 2] - value[0, 0] - value[1, 1]) * 2.0
+            quaternion = (
+                (value[0, 2] + value[2, 0]) / scale,
+                (value[1, 2] + value[2, 1]) / scale,
+                0.25 * scale,
+                (value[1, 0] - value[0, 1]) / scale,
+            )
+    return q_normalize(tuple(float(item) for item in quaternion))
+
+
+def camera_info_to_rectified_calibration(
+    message: Any,
+    topic: str,
+) -> CameraCalibration:
+    """Convert ROS CameraInfo for image_rect_color into Segments geometry."""
+    frame_id = normalize_frame_id(str(message.header.frame_id))
+    if not frame_id:
+        raise RuntimeError(f"CameraInfo on {topic} has an empty frame_id")
+    width = int(message.width)
+    height = int(message.height)
+    if width <= 0 or height <= 0:
+        raise RuntimeError(f"CameraInfo on {topic} has invalid dimensions {width}x{height}")
+
+    distortion_model = str(message.distortion_model).strip()
+    expected_distortion_lengths = {
+        "plumb_bob": 5,
+        "rational_polynomial": 8,
+        "equidistant": 4,
+    }
+    if distortion_model not in expected_distortion_lengths:
+        raise RuntimeError(
+            f"CameraInfo on {topic} has unsupported distortion model {distortion_model!r}"
+        )
+    distortion = np.asarray(message.d, dtype=np.float64)
+    if distortion.shape != (expected_distortion_lengths[distortion_model],):
+        raise RuntimeError(
+            f"CameraInfo on {topic} has {len(distortion)} distortion coefficients for "
+            f"{distortion_model}, expected {expected_distortion_lengths[distortion_model]}"
+        )
+
+    raw_intrinsic = np.asarray(message.k, dtype=np.float64)
+    rectification = np.asarray(message.r, dtype=np.float64)
+    projection = np.asarray(message.p, dtype=np.float64)
+    if raw_intrinsic.shape != (9,) or rectification.shape != (9,) or projection.shape != (12,):
+        raise RuntimeError(f"CameraInfo on {topic} has malformed K, R, or P arrays")
+    if not (
+        np.isfinite(raw_intrinsic).all()
+        and np.isfinite(rectification).all()
+        and np.isfinite(projection).all()
+        and np.isfinite(distortion).all()
+    ):
+        raise RuntimeError(f"CameraInfo on {topic} contains non-finite calibration values")
+    if raw_intrinsic[0] <= 0.0 or raw_intrinsic[4] <= 0.0:
+        raise RuntimeError(f"CameraInfo on {topic} has non-positive raw focal lengths")
+
+    rectification = rectification.reshape(3, 3)
+    if not np.allclose(rectification @ rectification.T, np.eye(3), atol=1e-7, rtol=0.0):
+        raise RuntimeError(f"CameraInfo on {topic} has a non-orthonormal rectification matrix")
+    if not math.isclose(float(np.linalg.det(rectification)), 1.0, abs_tol=1e-7):
+        raise RuntimeError(f"CameraInfo on {topic} has an improper rectification rotation")
+
+    projection = projection.reshape(3, 4)
+    intrinsic = projection[:, :3]
+    if intrinsic[0, 0] <= 0.0 or intrinsic[1, 1] <= 0.0:
+        raise RuntimeError(f"CameraInfo on {topic} has non-positive rectified focal lengths")
+    if not np.allclose(intrinsic[2], (0.0, 0.0, 1.0), atol=1e-9, rtol=0.0):
+        raise RuntimeError(f"CameraInfo on {topic} has an unsupported projection matrix")
+    try:
+        rectified_from_raw_translation = np.linalg.solve(intrinsic, projection[:, 3])
+    except np.linalg.LinAlgError as exc:
+        raise RuntimeError(f"CameraInfo on {topic} has a singular projection matrix") from exc
+    raw_from_rectified_rotation_matrix = rectification.T
+    raw_from_rectified_translation = (
+        -raw_from_rectified_rotation_matrix @ rectified_from_raw_translation
+    )
+
+    return CameraCalibration(
+        frame_id=frame_id,
+        width=width,
+        height=height,
+        intrinsic_matrix=tuple(tuple(float(item) for item in row) for row in intrinsic),
+        source_distortion_model=distortion_model,
+        source_distortion_coefficients=tuple(float(item) for item in distortion),
+        rectification_matrix=tuple(
+            tuple(float(item) for item in row) for row in rectification
+        ),
+        raw_from_rectified_translation=tuple(
+            float(item) for item in raw_from_rectified_translation
+        ),
+        raw_from_rectified_rotation=_rotation_matrix_to_quaternion(
+            raw_from_rectified_rotation_matrix
+        ),
+    )
+
+
+def rectified_camera_extrinsics(
+    lidar_from_raw_camera: Any,
+    calibration: CameraCalibration,
+) -> dict[str, Any]:
+    """Return camera pose in LiDAR coordinates (T_lidar_rectified-camera)."""
+    if not bool(getattr(lidar_from_raw_camera, "is_static", False)):
+        raise RuntimeError("camera extrinsics must resolve entirely through static TF")
+    lidar_from_raw = RigidTransform(
+        np.asarray(lidar_from_raw_camera.translation, dtype=np.float64),
+        np.asarray(lidar_from_raw_camera.rotation, dtype=np.float64),
+    )
+    raw_from_rectified = RigidTransform(
+        np.asarray(calibration.raw_from_rectified_translation, dtype=np.float64),
+        np.asarray(calibration.raw_from_rectified_rotation, dtype=np.float64),
+    )
+    lidar_from_rectified = lidar_from_raw.compose(raw_from_rectified)
+    translation = lidar_from_rectified.translation
+    rotation = q_normalize(tuple(float(item) for item in lidar_from_rectified.quaternion_xyzw))
+    return {
+        "translation": {
+            "x": float(translation[0]),
+            "y": float(translation[1]),
+            "z": float(translation[2]),
+        },
+        "rotation": {
+            "qx": rotation[0],
+            "qy": rotation[1],
+            "qz": rotation[2],
+            "qw": rotation[3],
+        },
+    }
+
+
+def jpeg_dimensions(data: bytes) -> tuple[int, int]:
+    """Read JPEG width/height without decoding or changing the source bytes."""
+    if len(data) < 4 or data[:2] != b"\xff\xd8":
+        raise RuntimeError("compressed camera payload is not a JPEG")
+    start_of_frame = {
+        0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+        0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+    }
+    offset = 2
+    while offset < len(data):
+        while offset < len(data) and data[offset] != 0xFF:
+            offset += 1
+        while offset < len(data) and data[offset] == 0xFF:
+            offset += 1
+        if offset >= len(data):
+            break
+        marker = data[offset]
+        offset += 1
+        if marker in {0x01, *range(0xD0, 0xD9)}:
+            continue
+        if marker in {0xD9, 0xDA} or offset + 2 > len(data):
+            break
+        segment_length = int.from_bytes(data[offset:offset + 2], "big")
+        if segment_length < 2 or offset + segment_length > len(data):
+            raise RuntimeError("camera JPEG contains an invalid segment length")
+        if marker in start_of_frame:
+            if segment_length < 7:
+                raise RuntimeError("camera JPEG has a malformed start-of-frame segment")
+            height = int.from_bytes(data[offset + 3:offset + 5], "big")
+            width = int.from_bytes(data[offset + 5:offset + 7], "big")
+            if width <= 0 or height <= 0:
+                raise RuntimeError("camera JPEG has invalid dimensions")
+            return width, height
+        offset += segment_length
+    raise RuntimeError("camera JPEG has no supported start-of-frame marker")
 
 
 POINT_FIELD_DTYPES = {
@@ -743,6 +1071,9 @@ def read_deskew_geometry(
     tf_buffer = TfBuffer()
     tf_types = {topic: get_message(types[topic]) for topic in settings.tf_topics}
     poses: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    static_edges: dict[
+        tuple[str, str], tuple[np.ndarray, np.ndarray]
+    ] = {}
     reader = _reader(mcap)
     try:
         while reader.has_next():
@@ -750,6 +1081,37 @@ def read_deskew_geometry(
             if topic not in tf_types:
                 continue
             message = deserialize_message(data, tf_types[topic])
+            if topic == "/tf_static":
+                for stamped in message.transforms:
+                    parent = normalize_frame_id(str(stamped.header.frame_id))
+                    child = normalize_frame_id(str(stamped.child_frame_id))
+                    if not parent or not child:
+                        raise RuntimeError("/tf_static contains an empty parent or child frame")
+                    translation = stamped.transform.translation
+                    rotation = stamped.transform.rotation
+                    position = np.asarray(
+                        (translation.x, translation.y, translation.z),
+                        dtype=np.float64,
+                    )
+                    quaternion = np.asarray(
+                        q_normalize(
+                            (rotation.x, rotation.y, rotation.z, rotation.w)
+                        ),
+                        dtype=np.float64,
+                    )
+                    key = (parent, child)
+                    previous = static_edges.setdefault(key, (position, quaternion))
+                    if not (
+                        np.allclose(previous[0], position, atol=1e-9, rtol=0.0)
+                        and math.isclose(
+                            abs(float(previous[1] @ quaternion)),
+                            1.0,
+                            abs_tol=1e-9,
+                        )
+                    ):
+                        raise RuntimeError(
+                            f"conflicting repeated static TF edge {parent}->{child}"
+                        )
             tf_buffer.add_message(topic, message, int(record_ns))
             if topic != "/tf":
                 continue
@@ -830,12 +1192,14 @@ def export_bag(
     print("  Loading FastLIO trajectory for per-point LiDAR deskew...", flush=True)
     trajectory, geometry_tf_buffer = read_deskew_geometry(settings, mcap, types)
 
-    selected: dict[str, dict[int, list[int]]] = {}
-    for sensor in settings.lidars:
-        by_index: dict[int, list[int]] = defaultdict(list)
-        for group_index, group in enumerate(groups):
-            by_index[group.lidar_source_indices[sensor.topic]].append(group_index)
-        selected[sensor.topic] = dict(by_index)
+    selected_lidars = {
+        sensor.topic: source_index_groups(groups, sensor.topic, "lidar")
+        for sensor in settings.lidars
+    }
+    selected_cameras = {
+        sensor.topic: source_index_groups(groups, sensor.topic, "camera")
+        for sensor in settings.cameras
+    }
 
     lidar_frames: dict[str, list[AssetFrame | None]] = {
         sensor.name: [None] * group_count for sensor in settings.lidars
@@ -847,21 +1211,32 @@ def export_bag(
     tracking_timestamps_ns: list[int | None] = [None] * group_count
     lidar_by_topic = {item.topic: item for item in settings.lidars}
     camera_by_topic = {item.topic: item for item in settings.cameras}
+    camera_by_info_topic = {
+        item.camera_info_topic: item
+        for item in settings.cameras
+        if item.camera_info_topic is not None
+    }
     relevant_topics = (
         set(lidar_by_topic)
         | set(camera_by_topic)
+        | set(camera_by_info_topic)
         | {settings.tracking_topic}
         | set(settings.tf_topics)
     )
     message_types = {topic: get_message(types[topic]) for topic in relevant_topics}
     lidar_occurrence: Counter[str] = Counter()
     camera_occurrence: Counter[str] = Counter()
+    camera_calibrations: dict[str, CameraCalibration] = {}
+    camera_written_assets: set[str] = set()
     track_occurrence = 0
     body_from_sensor_by_frame: dict[str, RigidTransform] = {}
     lidar_input_point_counts: Counter[str] = Counter()
     lidar_output_point_counts: Counter[str] = Counter()
     lidar_nonfinite_point_counts: Counter[str] = Counter()
     lidar_extrapolated_point_counts: Counter[str] = Counter()
+    lidar_startup_held_point_counts: Counter[str] = Counter()
+    lidar_startup_held_reference_counts: Counter[str] = Counter()
+    lidar_startup_hold_max_ns: Counter[str] = Counter()
     lidar_scan_spans: dict[str, list[int]] = {}
     tf_buffer = TfBuffer()
     tf_message_counts: Counter[str] = Counter()
@@ -895,7 +1270,7 @@ def export_bag(
             if topic in lidar_by_topic:
                 source_index = lidar_occurrence[topic]
                 lidar_occurrence[topic] += 1
-                group_indices = selected[topic].get(source_index)
+                group_indices = selected_lidars[topic].get(source_index)
                 if not group_indices:
                     continue
                 message = deserialize_message(data, message_types[topic])
@@ -927,13 +1302,21 @@ def export_bag(
                         quaternion_xyzw=np.asarray(static_pose.rotation, dtype=np.float64),
                     )
                     body_from_sensor_by_frame[frame_id] = body_from_sensor
-                deskewed = deskew_pointcloud_to_reference(
-                    message,
-                    body_from_sensor,
-                    trajectory,
-                    reference_stamp_ns=actual_stamp,
-                    max_extrapolation_ns=settings.max_pose_extrapolation_ns,
-                )
+                try:
+                    deskewed = deskew_pointcloud_to_reference(
+                        message,
+                        body_from_sensor,
+                        trajectory,
+                        reference_stamp_ns=actual_stamp,
+                        max_extrapolation_ns=settings.max_pose_extrapolation_ns,
+                        max_startup_hold_ns=settings.max_startup_pose_hold_ns,
+                    )
+                except ValueError as exc:
+                    raise RuntimeError(
+                        f"LiDAR deskew failed for {sensor.name} ({topic}), "
+                        f"source index {source_index}, association groups "
+                        f"{group_indices}: {exc}"
+                    ) from exc
                 points = deskewed.points_xyzi
                 if not len(points):
                     raise RuntimeError(
@@ -945,6 +1328,16 @@ def export_bag(
                 lidar_nonfinite_point_counts[sensor.name] += deskewed.nonfinite_point_count
                 lidar_extrapolated_point_counts[sensor.name] += (
                     deskewed.extrapolated_point_count
+                )
+                lidar_startup_held_point_counts[sensor.name] += (
+                    deskewed.startup_held_point_count
+                )
+                lidar_startup_held_reference_counts[sensor.name] += int(
+                    deskewed.startup_reference_held
+                )
+                lidar_startup_hold_max_ns[sensor.name] = max(
+                    lidar_startup_hold_max_ns[sensor.name],
+                    deskewed.startup_hold_max_ns,
                 )
                 span_limits = lidar_scan_spans.setdefault(
                     sensor.name, [deskewed.scan_span_ns, deskewed.scan_span_ns]
@@ -974,38 +1367,62 @@ def export_bag(
                     )
                 continue
 
+            if topic in camera_by_info_topic:
+                message = deserialize_message(data, message_types[topic])
+                sensor = camera_by_info_topic[topic]
+                calibration = camera_info_to_rectified_calibration(message, topic)
+                previous = camera_calibrations.setdefault(sensor.name, calibration)
+                if previous != calibration:
+                    raise RuntimeError(
+                        f"CameraInfo calibration changes within the bag for {sensor.name}"
+                    )
+                continue
+
             if topic in camera_by_topic:
-                frame_index = camera_occurrence[topic]
+                source_index = camera_occurrence[topic]
                 camera_occurrence[topic] += 1
-                if frame_index >= group_count:
-                    raise RuntimeError(f"extra camera frame on {topic}: index {frame_index}")
+                group_indices = selected_cameras[topic].get(source_index)
+                if not group_indices:
+                    continue
                 message = deserialize_message(data, message_types[topic])
                 image_format = str(message.format).lower()
                 if "jpeg" not in image_format and "jpg" not in image_format:
                     raise RuntimeError(f"camera topic {topic} is not JPEG: format={message.format!r}")
                 sensor = camera_by_topic[topic]
-                source_topic = sensor.association_source_topic
-                assert source_topic is not None
                 actual_stamp = message_stamp_ns(message, int(record_ns))
-                expected_stamp = groups[frame_index].camera_timestamps_ns[source_topic]
-                if expected_stamp and actual_stamp != expected_stamp:
+                frame_id = normalize_frame_id(str(message.header.frame_id))
+                if not frame_id:
                     raise RuntimeError(
-                        f"association stamp mismatch for camera {topic} group {frame_index}: "
-                        f"source {source_topic} entry={expected_stamp}, rendered image={actual_stamp}"
+                        f"empty CompressedImage frame_id on {topic} source index {source_index}"
                     )
-                asset_key = f"camera/{sensor.name}/frame_{frame_index:06d}.jpg"
+                image_bytes = bytes(message.data)
+                width, height = jpeg_dimensions(image_bytes)
+                asset_key = (
+                    f"camera_original/{sensor.name}/source_{source_index:06d}.jpg"
+                )
                 path = staging / asset_key if write_assets else None
-                if write_assets:
+                if write_assets and asset_key not in camera_written_assets:
                     assert path is not None
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(bytes(message.data))
-                camera_frames[sensor.name][frame_index] = AssetFrame(
-                    group_index=frame_index,
-                    timestamp_ns=actual_stamp,
-                    frame_id=normalize_frame_id(str(message.header.frame_id)),
-                    asset_key=asset_key,
-                    file_path=path,
-                )
+                    path.write_bytes(image_bytes)
+                    camera_written_assets.add(asset_key)
+                for group_index in group_indices:
+                    expected_stamp = groups[group_index].camera_timestamps_ns[topic]
+                    if expected_stamp and actual_stamp != expected_stamp:
+                        raise RuntimeError(
+                            f"association stamp mismatch for camera {topic} group "
+                            f"{group_index}, source index {source_index}: "
+                            f"entry={expected_stamp}, message={actual_stamp}"
+                        )
+                    camera_frames[sensor.name][group_index] = AssetFrame(
+                        group_index=group_index,
+                        timestamp_ns=actual_stamp,
+                        frame_id=frame_id,
+                        asset_key=asset_key,
+                        file_path=path,
+                        width=width,
+                        height=height,
+                    )
                 continue
 
             if topic == settings.tracking_topic:
@@ -1054,20 +1471,41 @@ def export_bag(
             tf_stream.close()
 
     for sensor in settings.lidars:
-        if lidar_occurrence[sensor.topic] <= max(selected[sensor.topic]):
+        highest_selected = max(selected_lidars[sensor.topic])
+        if lidar_occurrence[sensor.topic] <= highest_selected:
             raise RuntimeError(
-                f"association selects missing source index {max(selected[sensor.topic])} on {sensor.topic}; "
+                f"association selects missing source index {highest_selected} on {sensor.topic}; "
                 f"topic has {lidar_occurrence[sensor.topic]} records"
             )
         if any(item is None for item in lidar_frames[sensor.name]):
             raise RuntimeError(f"failed to resolve every association group for LiDAR {sensor.name}")
     for sensor in settings.cameras:
-        if camera_occurrence[sensor.topic] != group_count:
+        highest_selected = max(selected_cameras[sensor.topic])
+        if camera_occurrence[sensor.topic] <= highest_selected:
             raise RuntimeError(
-                f"camera {sensor.name} has {camera_occurrence[sensor.topic]} frames, expected {group_count}"
+                f"association selects missing source index {highest_selected} on {sensor.topic}; "
+                f"topic has {camera_occurrence[sensor.topic]} records"
             )
         if any(item is None for item in camera_frames[sensor.name]):
             raise RuntimeError(f"camera {sensor.name} has unresolved frames")
+        calibration = camera_calibrations.get(sensor.name)
+        if calibration is None:
+            raise RuntimeError(
+                f"no CameraInfo records found for {sensor.name} on {sensor.camera_info_topic}"
+            )
+        for frame in camera_frames[sensor.name]:
+            assert frame is not None
+            if frame.frame_id != calibration.frame_id:
+                raise RuntimeError(
+                    f"camera frame mismatch for {sensor.name}: image={frame.frame_id}, "
+                    f"CameraInfo={calibration.frame_id}"
+                )
+            if (frame.width, frame.height) != (calibration.width, calibration.height):
+                raise RuntimeError(
+                    f"camera dimensions mismatch for {sensor.name}: JPEG="
+                    f"{frame.width}x{frame.height}, CameraInfo="
+                    f"{calibration.width}x{calibration.height}"
+                )
     if track_occurrence != group_count or any(item is None for item in tracking_frames):
         raise RuntimeError(f"tracking topic has {track_occurrence} frames, expected {group_count}")
     if any(item is None for item in tracking_timestamps_ns):
@@ -1105,6 +1543,35 @@ def export_bag(
                 )
             frame.url = None
 
+    camera_extrinsics: dict[str, dict[str, dict[str, Any]]] = {}
+    for lidar in settings.lidars:
+        lidar_frame_ids = {
+            frame.frame_id for frame in lidar_frames[lidar.name] if frame is not None
+        }
+        if len(lidar_frame_ids) != 1:
+            raise RuntimeError(
+                f"LiDAR {lidar.name} changes frame_id within the bag: {sorted(lidar_frame_ids)}"
+            )
+        lidar_frame_id = next(iter(lidar_frame_ids))
+        per_camera: dict[str, dict[str, Any]] = {}
+        for camera in settings.cameras:
+            calibration = camera_calibrations[camera.name]
+            lidar_from_camera = geometry_tf_buffer.lookup_pose(
+                lidar_frame_id,
+                calibration.frame_id,
+                groups[0].timestamp_ns,
+                settings.max_tf_delta_ns,
+            )
+            if lidar_from_camera is None:
+                raise RuntimeError(
+                    f"cannot resolve TF extrinsic {lidar_frame_id}<-{calibration.frame_id}"
+                )
+            per_camera[camera.name] = rectified_camera_extrinsics(
+                lidar_from_camera,
+                calibration,
+            )
+        camera_extrinsics[lidar.name] = per_camera
+
     print(f"    Scanned {record_count} source messages", flush=True)
     return BagExport(
         sample_name=sample_name,
@@ -1113,6 +1580,8 @@ def export_bag(
         groups=groups,
         lidar_frames={name: [item for item in frames if item is not None] for name, frames in lidar_frames.items()},
         camera_frames={name: [item for item in frames if item is not None] for name, frames in camera_frames.items()},
+        camera_calibrations=camera_calibrations,
+        camera_extrinsics=camera_extrinsics,
         tracking_frames=[item for item in tracking_frames if item is not None],
         tf_sidecar=tf_sidecar,
         tf_message_counts=dict(tf_message_counts),
@@ -1125,6 +1594,11 @@ def export_bag(
         lidar_output_point_counts=dict(lidar_output_point_counts),
         lidar_nonfinite_point_counts=dict(lidar_nonfinite_point_counts),
         lidar_extrapolated_point_counts=dict(lidar_extrapolated_point_counts),
+        lidar_startup_held_point_counts=dict(lidar_startup_held_point_counts),
+        lidar_startup_held_reference_counts=dict(
+            lidar_startup_held_reference_counts
+        ),
+        lidar_startup_hold_max_ns=dict(lidar_startup_hold_max_ns),
         lidar_scan_span_ns={
             name: {"minimum": limits[0], "maximum": limits[1]}
             for name, limits in sorted(lidar_scan_spans.items())
@@ -1143,10 +1617,24 @@ def summarize_export(settings: Settings, result: BagExport) -> None:
             f"{result.lidar_output_point_counts[sensor.name]} deskewed points, "
             f"scan span {span['minimum'] / 1_000_000:.3f}.."
             f"{span['maximum'] / 1_000_000:.3f} ms, "
-            f"{result.lidar_extrapolated_point_counts[sensor.name]} extrapolated"
+            f"{result.lidar_extrapolated_point_counts[sensor.name]} outside "
+            "trajectory, "
+            f"{result.lidar_startup_held_point_counts.get(sensor.name, 0)} "
+            "startup-held points/"
+            f"{result.lidar_startup_held_reference_counts.get(sensor.name, 0)} "
+            "references "
+            f"(max {result.lidar_startup_hold_max_ns.get(sensor.name, 0) / 1_000_000:.3f} ms)"
         )
     for sensor in settings.cameras:
-        print(f"  Camera {sensor.name}: {len(result.camera_frames[sensor.name])} JPEG frames")
+        frames = result.camera_frames[sensor.name]
+        unique_sources = len({item.asset_key for item in frames})
+        calibration = result.camera_calibrations[sensor.name]
+        print(
+            f"  Camera {sensor.name}: {len(frames)} group frames "
+            f"({unique_sources} original JPEG records), "
+            f"{calibration.width}x{calibration.height}, {calibration.frame_id}, "
+            "rectified CameraInfo.P + static TF"
+        )
     annotation_count = sum(len(frame) for frame in result.tracking_frames)
     print(f"  Tracking: {len(result.tracking_frames)} frames, {annotation_count} cuboids, {result.unique_track_count} tracks")
     print(f"  Tracking/group timestamp offset: {result.tracking_group_offset_ns / 1_000_000:.3f} ms")
@@ -1162,6 +1650,47 @@ def apply_asset_urls(result: BagExport, urls: dict[str, str]) -> None:
             frame.url = urls[frame.asset_key]
 
 
+def calibrated_images_for_group(
+    settings: Settings,
+    result: BagExport,
+    lidar_name: str,
+    group_index: int,
+    placeholders: bool = False,
+) -> list[dict[str, Any]]:
+    images: list[dict[str, Any]] = []
+    for camera in settings.cameras:
+        item = result.camera_frames[camera.name][group_index]
+        url = item.url or (
+            f"https://example.invalid/{item.asset_key}" if placeholders else None
+        )
+        if not url:
+            raise RuntimeError(f"camera frame has no URL: {item.asset_key}")
+        calibration = result.camera_calibrations[camera.name]
+        if camera.row is None or camera.col is None:
+            raise RuntimeError(f"camera {camera.name} has no display-grid position")
+        images.append(
+            {
+                "url": url,
+                "row": camera.row,
+                "col": camera.col,
+                "intrinsics": {
+                    "intrinsic_matrix": [
+                        [float(value) for value in row]
+                        for row in calibration.intrinsic_matrix
+                    ]
+                },
+                "extrinsics": json.loads(
+                    json.dumps(result.camera_extrinsics[lidar_name][camera.name])
+                ),
+                # ROS optical frames and rectified image coordinates follow
+                # the OpenCV x-right, y-down, z-forward convention.
+                "camera_convention": "OpenCV",
+                "name": camera.name,
+            }
+        )
+    return images
+
+
 def sample_attributes(settings: Settings, result: BagExport, placeholders: bool = False) -> dict[str, Any]:
     sensors: list[dict[str, Any]] = []
     for sensor in settings.lidars:
@@ -1175,6 +1704,13 @@ def sample_attributes(settings: Settings, result: BagExport, placeholders: bool 
                 "name": f"group_{item.group_index:06d}",
                 "timestamp": str(item.timestamp_ns),
                 "ego_pose": item.ego_pose,
+                "images": calibrated_images_for_group(
+                    settings,
+                    result,
+                    sensor.name,
+                    item.group_index,
+                    placeholders,
+                ),
             }
             if settings.include_bounds and item.bounds:
                 frame["bounds"] = item.bounds
@@ -1337,6 +1873,164 @@ def exact_remote_sample(client: Any, dataset_id: str, name: str) -> Any | None:
     return exact[0] if exact else None
 
 
+def _asset_url(value: Any) -> str:
+    mapping = value if isinstance(value, dict) else {}
+    return str(mapping.get("url") or mapping.get("signed_url") or "")
+
+
+def _assert_numeric_structure_close(actual: Any, expected: Any, path: str) -> None:
+    if isinstance(expected, dict):
+        if not isinstance(actual, dict) or set(actual) != set(expected):
+            raise RuntimeError(f"remote camera geometry keys differ at {path}")
+        for key, value in expected.items():
+            _assert_numeric_structure_close(actual[key], value, f"{path}.{key}")
+        return
+    if isinstance(expected, list):
+        if not isinstance(actual, list) or len(actual) != len(expected):
+            raise RuntimeError(f"remote camera geometry shape differs at {path}")
+        for index, value in enumerate(expected):
+            _assert_numeric_structure_close(actual[index], value, f"{path}[{index}]")
+        return
+    if isinstance(expected, (int, float)) and not isinstance(expected, bool):
+        try:
+            numeric_actual = float(actual)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(f"remote camera geometry is nonnumeric at {path}") from exc
+        if not math.isclose(numeric_actual, float(expected), rel_tol=0.0, abs_tol=1e-9):
+            raise RuntimeError(
+                f"remote camera geometry differs at {path}: "
+                f"remote={numeric_actual}, expected={expected}"
+            )
+        return
+    if actual != expected:
+        raise RuntimeError(
+            f"remote camera geometry differs at {path}: remote={actual!r}, expected={expected!r}"
+        )
+
+
+def verify_remote_camera_geometry(
+    settings: Settings,
+    sample_name: str,
+    sample_sensors: list[dict[str, Any]],
+    metadata: dict[str, Any],
+    group_count: int,
+) -> None:
+    if group_count < 1:
+        raise RuntimeError(f"remote sample lacks camera groups: {sample_name}")
+    expected_names = [item.name for item in (*settings.lidars, *settings.cameras)]
+    if [item.get("name") for item in sample_sensors] != expected_names:
+        raise RuntimeError(f"remote camera sensor order mismatch for {sample_name}")
+    if any(
+        len(item.get("attributes", {}).get("frames", [])) != group_count
+        for item in sample_sensors
+    ):
+        raise RuntimeError(f"remote camera frame counts mismatch for {sample_name}")
+    if metadata.get("upload_profile") != UPLOAD_PROFILE:
+        raise RuntimeError(
+            f"remote sample {sample_name} uses an old upload profile; delete and recreate it"
+        )
+    if metadata.get("camera_geometry") != CAMERA_GEOMETRY_METHOD:
+        raise RuntimeError(
+            f"remote sample {sample_name} has unversioned or stale camera geometry; "
+            "delete and recreate it"
+        )
+    if metadata.get("camera_image_kind") != "association_selected_original_rectified_jpeg":
+        raise RuntimeError(f"remote sample {sample_name} does not use original camera images")
+    if list(metadata.get("camera_topics") or []) != [item.topic for item in settings.cameras]:
+        raise RuntimeError(f"remote original-camera topics mismatch for {sample_name}")
+    if dict(metadata.get("camera_info_topics") or {}) != {
+        item.name: item.camera_info_topic for item in settings.cameras
+    }:
+        raise RuntimeError(f"remote CameraInfo topics mismatch for {sample_name}")
+    contract = metadata.get("camera_geometry_contract")
+    if not isinstance(contract, dict):
+        raise RuntimeError(f"remote camera geometry contract is missing for {sample_name}")
+    if metadata.get("camera_geometry_sha256") != canonical_sha256(contract):
+        raise RuntimeError(f"remote camera geometry digest mismatch for {sample_name}")
+    if (
+        contract.get("version") != CAMERA_GEOMETRY_METHOD
+        or contract.get("image_kind")
+        != "association_selected_original_rectified_jpeg"
+    ):
+        raise RuntimeError(f"remote camera geometry contract version mismatch for {sample_name}")
+    if int(metadata.get("calibrated_image_reference_count", -1)) != (
+        len(settings.lidars) * len(settings.cameras) * group_count
+    ):
+        raise RuntimeError(f"remote calibrated-image count mismatch for {sample_name}")
+
+    camera_contracts = contract.get("cameras") or {}
+    lidar_contracts = contract.get("lidars") or {}
+    if set(camera_contracts) != {item.name for item in settings.cameras}:
+        raise RuntimeError(f"remote camera calibration set mismatch for {sample_name}")
+    if set(lidar_contracts) != {item.name for item in settings.lidars}:
+        raise RuntimeError(f"remote camera reference-LiDAR set mismatch for {sample_name}")
+    expected_unique_assets = 0
+    for camera in settings.cameras:
+        camera_contract = camera_contracts[camera.name]
+        if (
+            camera_contract.get("image_topic") != camera.topic
+            or camera_contract.get("camera_info_topic") != camera.camera_info_topic
+            or camera_contract.get("camera_convention") != "OpenCV"
+            or camera_contract.get("segments_distortion") is not None
+            or (camera_contract.get("row"), camera_contract.get("col"))
+            != (camera.row, camera.col)
+            or int(camera_contract.get("selected_group_frames", 0)) != group_count
+        ):
+            raise RuntimeError(f"remote camera calibration contract mismatch for {camera.name}")
+        unique_records = int(camera_contract.get("unique_source_records", 0))
+        if unique_records < 1 or unique_records > group_count:
+            raise RuntimeError(f"remote camera source-record count is invalid for {camera.name}")
+        expected_unique_assets += unique_records
+    if int(metadata.get("camera_original_asset_count", -1)) != expected_unique_assets:
+        raise RuntimeError(f"remote original-camera asset count mismatch for {sample_name}")
+    camera_sensor_offset = len(settings.lidars)
+    for lidar_index, lidar in enumerate(settings.lidars):
+        lidar_frames = sample_sensors[lidar_index].get("attributes", {}).get("frames", [])
+        lidar_contract = lidar_contracts.get(lidar.name) or {}
+        if lidar_contract.get("extrinsic_direction") != "lidar_from_rectified_camera":
+            raise RuntimeError(f"remote camera extrinsic direction mismatch for {sample_name}")
+        expected_extrinsics = lidar_contract.get("cameras") or {}
+        for group_index, lidar_frame in enumerate(lidar_frames):
+            calibrated = lidar_frame.get("images") or []
+            if len(calibrated) != len(settings.cameras):
+                raise RuntimeError(
+                    f"remote {lidar.name} frame {group_index} does not contain "
+                    f"{len(settings.cameras)} calibrated images"
+                )
+            for camera_index, camera in enumerate(settings.cameras):
+                image = calibrated[camera_index]
+                camera_contract = camera_contracts.get(camera.name) or {}
+                camera_frames = sample_sensors[
+                    camera_sensor_offset + camera_index
+                ].get("attributes", {}).get("frames", [])
+                sequence_url = _asset_url(camera_frames[group_index].get("image"))
+                if not sequence_url or _asset_url(image) != sequence_url:
+                    raise RuntimeError(
+                        f"remote calibrated image does not reuse the original camera asset "
+                        f"for {camera.name} frame {group_index}"
+                    )
+                if image.get("name") != camera.name:
+                    raise RuntimeError(f"remote calibrated image name mismatch for {camera.name}")
+                if (image.get("row"), image.get("col")) != (camera.row, camera.col):
+                    raise RuntimeError(f"remote camera grid position mismatch for {camera.name}")
+                if str(image.get("camera_convention")) != "OpenCV":
+                    raise RuntimeError(f"remote camera convention mismatch for {camera.name}")
+                if image.get("distortion") not in (None, {}):
+                    raise RuntimeError(
+                        f"rectified remote camera {camera.name} must not apply raw distortion"
+                    )
+                _assert_numeric_structure_close(
+                    (image.get("intrinsics") or {}).get("intrinsic_matrix"),
+                    camera_contract.get("intrinsic_matrix"),
+                    f"{lidar.name}.{camera.name}.intrinsics",
+                )
+                _assert_numeric_structure_close(
+                    image.get("extrinsics"),
+                    expected_extrinsics.get(camera.name),
+                    f"{lidar.name}.{camera.name}.extrinsics",
+                )
+
+
 def sample_is_verified_prelabel(client: Any, settings: Settings, sample: Any) -> bool:
     from segments.exceptions import NotFoundError
 
@@ -1369,12 +2063,71 @@ def sample_is_verified_prelabel(client: Any, settings: Settings, sample: Any) ->
             f"{remote_geometry or 'unversioned/raw'!r}, expected "
             f"{LIDAR_DESKEW_METHOD!r}; delete and recreate that sample"
         )
+    if int(metadata.get("lidar_pose_extrapolation_limit_ns", -1)) != (
+        settings.max_pose_extrapolation_ns
+    ):
+        raise RuntimeError(
+            f"remote sample {sample.name} uses a different LiDAR pose "
+            "extrapolation limit; delete and recreate that sample"
+        )
+    if metadata.get("lidar_startup_pose_hold_method") != STARTUP_POSE_HOLD_METHOD:
+        raise RuntimeError(
+            f"remote sample {sample.name} lacks the versioned FAST_LIO "
+            "startup-pose hold; delete and recreate that sample"
+        )
+    if int(metadata.get("lidar_startup_pose_hold_limit_ns", -1)) != (
+        settings.max_startup_pose_hold_ns
+    ):
+        raise RuntimeError(
+            f"remote sample {sample.name} uses a different FAST_LIO startup "
+            "pose-hold limit; delete and recreate that sample"
+        )
     group_count = int(metadata.get("association_group_count", 0))
     if group_count < 1:
         raise RuntimeError(f"remote sample lacks a valid association-group count: {sample.name}")
     if any(len(item.get("attributes", {}).get("frames", [])) != group_count for item in sample_sensors):
         raise RuntimeError(f"remote sample frame counts mismatch for {sample.name}")
+    verify_remote_camera_geometry(
+        settings,
+        str(sample.name),
+        sample_sensors,
+        metadata,
+        group_count,
+    )
     expected_lidar_names = {item.name for item in settings.lidars}
+    startup_held_points = {
+        str(name): int(count)
+        for name, count in (
+            metadata.get("lidar_startup_held_point_counts") or {}
+        ).items()
+    }
+    startup_held_references = {
+        str(name): int(count)
+        for name, count in (
+            metadata.get("lidar_startup_held_reference_counts") or {}
+        ).items()
+    }
+    startup_hold_maxima = {
+        str(name): int(count)
+        for name, count in (metadata.get("lidar_startup_hold_max_ns") or {}).items()
+    }
+    if (
+        set(startup_held_points) != expected_lidar_names
+        or set(startup_held_references) != expected_lidar_names
+        or set(startup_hold_maxima) != expected_lidar_names
+        or any(count < 0 for count in startup_held_points.values())
+        or any(
+            count < 0 or count > group_count
+            for count in startup_held_references.values()
+        )
+        or any(
+            value < 0 or value > settings.max_startup_pose_hold_ns
+            for value in startup_hold_maxima.values()
+        )
+    ):
+        raise RuntimeError(
+            f"remote sample lacks valid FAST_LIO startup-hold metrics: {sample.name}"
+        )
     remote_point_counts = {
         str(name): int(count)
         for name, count in (metadata.get("lidar_output_point_counts") or {}).items()
@@ -1401,7 +2154,7 @@ def sample_is_verified_prelabel(client: Any, settings: Settings, sample: Any) ->
             raise RuntimeError(f"3D cuboids are not synchronized across LiDAR sensors for {sample.name}")
     for sensor in label_sensors[len(settings.lidars) :]:
         if any(frame.get("annotations", []) for frame in sensor["attributes"]["frames"]):
-            raise RuntimeError(f"rendered-camera label frames must be structurally empty for {sample.name}")
+            raise RuntimeError(f"camera label frames must be structurally empty for {sample.name}")
 
     category_counts: Counter[int] = Counter()
     track_ids: set[int] = set()
@@ -1515,7 +2268,66 @@ def upload_assets(
     return urls, urls[tf_key]
 
 
+def camera_geometry_contract(settings: Settings, result: BagExport) -> dict[str, Any]:
+    cameras: dict[str, Any] = {}
+    for sensor in settings.cameras:
+        calibration = result.camera_calibrations[sensor.name]
+        cameras[sensor.name] = {
+            "image_topic": sensor.topic,
+            "camera_info_topic": sensor.camera_info_topic,
+            "frame_id": calibration.frame_id,
+            "width": calibration.width,
+            "height": calibration.height,
+            "row": sensor.row,
+            "col": sensor.col,
+            "intrinsic_matrix": [list(row) for row in calibration.intrinsic_matrix],
+            "source_distortion_model": calibration.source_distortion_model,
+            "source_distortion_coefficients": list(
+                calibration.source_distortion_coefficients
+            ),
+            "rectification_matrix": [
+                list(row) for row in calibration.rectification_matrix
+            ],
+            "segments_distortion": None,
+            "camera_convention": "OpenCV",
+            "selected_group_frames": len(result.camera_frames[sensor.name]),
+            "unique_source_records": len(
+                {item.asset_key for item in result.camera_frames[sensor.name]}
+            ),
+        }
+    lidars: dict[str, Any] = {}
+    for sensor in settings.lidars:
+        reference_frames = {
+            item.frame_id for item in result.lidar_frames[sensor.name]
+        }
+        if len(reference_frames) != 1:
+            raise RuntimeError(f"cannot summarize changing frame_id for {sensor.name}")
+        lidars[sensor.name] = {
+            "reference_frame": next(iter(reference_frames)),
+            "extrinsic_direction": "lidar_from_rectified_camera",
+            "cameras": result.camera_extrinsics[sensor.name],
+        }
+    return {
+        "version": CAMERA_GEOMETRY_METHOD,
+        "image_kind": "association_selected_original_rectified_jpeg",
+        "calibration_source": "ROS CameraInfo.P and R plus static /tf_static",
+        "cameras": cameras,
+        "lidars": lidars,
+    }
+
+
+def canonical_sha256(value: Any) -> str:
+    encoded = json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def sample_metadata(settings: Settings, result: BagExport, tf_url: str) -> dict[str, Any]:
+    camera_geometry = camera_geometry_contract(settings, result)
     return {
         "source_bag_directory": str(result.bag_dir),
         "source_mcap": str(result.mcap),
@@ -1523,21 +2335,42 @@ def sample_metadata(settings: Settings, result: BagExport, tf_url: str) -> dict[
         "source_mcap_mtime_ns": result.mcap.stat().st_mtime_ns,
         "association_topic": settings.association_topic,
         "association_group_count": len(result.groups),
+        "upload_profile": UPLOAD_PROFILE,
         "lidar_geometry": LIDAR_DESKEW_METHOD,
         "lidar_motion_frame": settings.body_frame,
         "lidar_point_time_field": "time_stamp",
         "lidar_pose_extrapolation_limit_ns": settings.max_pose_extrapolation_ns,
+        "lidar_startup_pose_hold_method": STARTUP_POSE_HOLD_METHOD,
+        "lidar_startup_pose_hold_limit_ns": settings.max_startup_pose_hold_ns,
         "lidar_input_point_counts": result.lidar_input_point_counts,
         "lidar_output_point_counts": result.lidar_output_point_counts,
         "lidar_nonfinite_point_counts": result.lidar_nonfinite_point_counts,
         "lidar_extrapolated_point_counts": result.lidar_extrapolated_point_counts,
+        "lidar_startup_held_point_counts": (
+            result.lidar_startup_held_point_counts
+        ),
+        "lidar_startup_held_reference_counts": (
+            result.lidar_startup_held_reference_counts
+        ),
+        "lidar_startup_hold_max_ns": result.lidar_startup_hold_max_ns,
         "lidar_scan_span_ns": result.lidar_scan_span_ns,
         "lidar_topics": [item.topic for item in settings.lidars],
         "camera_topics": [item.topic for item in settings.cameras],
-        "camera_association_source_topics": {
-            item.name: item.association_source_topic for item in settings.cameras
+        "camera_info_topics": {
+            item.name: item.camera_info_topic for item in settings.cameras
         },
-        "camera_annotation_note": "BEV boxes and class/score text are rendered into each JPEG; editable prelabels are the 3D cuboids",
+        "camera_geometry": CAMERA_GEOMETRY_METHOD,
+        "camera_image_kind": "association_selected_original_rectified_jpeg",
+        "camera_geometry_contract": camera_geometry,
+        "camera_geometry_sha256": canonical_sha256(camera_geometry),
+        "camera_original_asset_count": sum(
+            len({frame.asset_key for frame in frames})
+            for frames in result.camera_frames.values()
+        ),
+        "calibrated_image_reference_count": (
+            len(settings.lidars) * len(settings.cameras) * len(result.groups)
+        ),
+        "camera_annotation_note": "Original images are calibrated against every LiDAR; editable map-frame 3D cuboids project natively in Segments.ai",
         "tracking_topic": settings.tracking_topic,
         "tracking_frame_count": len(result.tracking_frames),
         "tracking_group_offset_ns": result.tracking_group_offset_ns,
@@ -1549,6 +2382,7 @@ def sample_metadata(settings: Settings, result: BagExport, tf_url: str) -> dict[
         "tf_topics": list(settings.tf_topics),
         "tf_sidecar_url": tf_url,
         "tf_sidecar_format": "gzip JSON Lines; one object per TransformStamped record",
+        "tf_native_mapping": "ego_pose stores map_from_lidar; calibrated-image extrinsics store lidar_from_rectified_camera; the sidecar preserves the complete original TF tree",
         "tf_message_counts": result.tf_message_counts,
         "tf_transform_count": result.tf_transform_count,
         "tf_edges": result.tf_edges,
@@ -1589,6 +2423,20 @@ def upload_one_bag(
             manifest.save_complete()
             print(f"  Already uploaded and PRELABELED; skipping sample {sample_name}")
             return
+
+        existing_attributes = plain(existing.attributes) or {}
+        if not existing_attributes.get("sensors"):
+            existing = client.get_sample(existing.uuid)
+            existing_attributes = plain(existing.attributes) or {}
+        existing_metadata = plain(existing.metadata) or {}
+        existing_group_count = int(existing_metadata.get("association_group_count", 0))
+        verify_remote_camera_geometry(
+            settings,
+            sample_name,
+            existing_attributes.get("sensors", []),
+            existing_metadata,
+            existing_group_count,
+        )
 
     staging = settings.work_dir / sample_name
     if existing is not None:
@@ -1723,9 +2571,12 @@ def main() -> int:
         settings = replace(settings, api_key_file=args.api_key_file.expanduser().resolve())
     discovered = discover_bags(settings)
     print(f"Config:  {settings.config_path}")
-    print(f"Bags:    {settings.bag_root / settings.bag_glob} ({len(discovered)} found)")
+    print(
+        f"Bags:    {settings.bag_root / '**' / settings.bag_glob} "
+        f"({len(discovered)} found)"
+    )
     print(f"Dataset: {settings.dataset_id}")
-    print("Sensors: 4 LiDAR + 6 rendered-BEV camera streams")
+    print("Sensors: 4 LiDAR + 8 association-selected original calibrated cameras")
     print(f"Classes: {settings.class_map}")
 
     if args.preflight_only:

@@ -19,11 +19,11 @@ fi
 
 CONFIG_FILE=$(realpath -m -- "${SEGMENTS_UPLOAD_CONFIG:-${PROJECT_ROOT}/config/segments_upload.yaml}")
 readonly CONFIG_FILE
-ASSOCIATION_SOURCE=$(realpath -m -- "${MULTI_LIDAR_CAM_ASSOCIATION_ROOT:-/home/eidf150/eidf150/farhad/workspaces/multi_lidar_cam_association}")
+ASSOCIATION_SOURCE=$(realpath -m -- "${MULTI_LIDAR_CAM_ASSOCIATION_ROOT:-/absolute/path/to/multi_lidar_cam_association}")
 readonly ASSOCIATION_SOURCE
-API_KEY_FILE=$(realpath -m -- "${SEGMENTS_AI_API_KEY_FILE:-/home/eidf150/eidf150/farhad/segments_ai_api_key}")
+API_KEY_FILE=$(realpath -m -- "${SEGMENTS_AI_API_KEY_FILE:-/absolute/path/to/segments_ai_api_key}")
 readonly API_KEY_FILE
-BAG_ROOT=$(realpath -m -- "${SEGMENTS_BAG_ROOT:-/mnt/data/test_data/output/segment_samples}")
+BAG_ROOT=$(realpath -m -- "${SEGMENTS_BAG_ROOT:-/absolute/path/to/annotation_output_root}")
 readonly BAG_ROOT
 readonly ROS_BASE_IMAGE="${SEGMENTS_ROS_BASE_IMAGE:-offline-adas-ros-jazzy:local}"
 readonly UPLOAD_IMAGE="${SEGMENTS_UPLOAD_IMAGE:-segment-ai-ros-jazzy:local}"
@@ -78,10 +78,29 @@ echo "Association package: ${ASSOCIATION_SOURCE}"
 echo "Bag root:            ${BAG_ROOT}"
 echo "Container image:     ${UPLOAD_IMAGE}"
 
-docker build \
-  --build-arg "ROS_BASE_IMAGE=${ROS_BASE_IMAGE}" \
-  --tag "${UPLOAD_IMAGE}" \
-  "${PROJECT_ROOT}"
+case "${SEGMENTS_REBUILD_IMAGE:-0}" in
+  0)
+    if docker image inspect "${UPLOAD_IMAGE}" >/dev/null 2>&1; then
+      echo "Reusing container image: ${UPLOAD_IMAGE}"
+    else
+      echo "Container image is missing; building it once: ${UPLOAD_IMAGE}"
+      docker build \
+        --build-arg "ROS_BASE_IMAGE=${ROS_BASE_IMAGE}" \
+        --tag "${UPLOAD_IMAGE}" \
+        "${PROJECT_ROOT}"
+    fi
+    ;;
+  1)
+    echo "Rebuilding container image: ${UPLOAD_IMAGE}"
+    docker build \
+      --build-arg "ROS_BASE_IMAGE=${ROS_BASE_IMAGE}" \
+      --tag "${UPLOAD_IMAGE}" \
+      "${PROJECT_ROOT}"
+    ;;
+  *)
+    fail "SEGMENTS_REBUILD_IMAGE must be 0 or 1"
+    ;;
+esac
 
 CONTAINER_SCRIPT='
 set -Eeuo pipefail
