@@ -6,9 +6,13 @@ find_package(ament_cmake REQUIRED)
 install(
   PROGRAMS
     upload_segments_ros2_mcap.py
+    upload_segments_multisensor.py
+    repair_camera_geometry.py
     delete_segments_dataset.py
   DESTINATION lib/${PROJECT_NAME}
 )
+
+install(FILES lidar_deskew.py camera_motion.py DESTINATION lib/${PROJECT_NAME})
 
 install(
   DIRECTORY

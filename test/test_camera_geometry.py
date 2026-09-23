@@ -97,7 +97,7 @@ class TestCameraInfoCalibration(unittest.TestCase):
         )
 
         self.assertIsInstance(calibration, CameraCalibration)
-        self.assertEqual(CAMERA_GEOMETRY_METHOD, "ros_rectified_camera_info_tf_v1")
+        self.assertEqual(CAMERA_GEOMETRY_METHOD, "ros_rectified_camera_info_tf_scan_phase_v2")
         self.assertEqual(calibration.frame_id, "camera_test_optical")
         self.assertEqual((calibration.width, calibration.height), (2400, 1200))
         self.assertEqual(
@@ -262,6 +262,14 @@ class TestCalibratedImagePayload(unittest.TestCase):
             for index, (name, _row, _col) in enumerate(camera_layout)
         }
         result = SimpleNamespace(
+            lidar_frames={"lidar_top": [SimpleNamespace(ego_pose={
+                "position": {"x": 0., "y": 0., "z": 0.},
+                "heading": {"qx": 0., "qy": 0., "qz": 0., "qw": 1.},
+            })]},
+            camera_motion={"cameras": {
+                name: {"map_from_camera": [extrinsic]}
+                for name, extrinsic in extrinsics.items()
+            }},
             camera_frames={
                 name: [
                     SimpleNamespace(

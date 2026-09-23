@@ -12,6 +12,9 @@ chmod 600 /path/to/segments_ai_api_key
 Each association group uploads four deskewed LiDARs and the exact eight selected
 original JPEGs. Every LiDAR frame carries CameraInfo/TF calibration for those
 images; the complete original `/tf` and `/tf_static` tree is also retained.
+Camera overlays compensate ego motion between the deskew reference and each
+camera's top-LiDAR trigger phase, without changing associations or timestamps.
+See [camera timing and existing-sample repair](docs/camera_motion.md).
 Motion extrapolation stays capped at 110 ms. A separately bounded 150 ms hold
 is allowed only before the first FAST_LIO pose when its first two poses are
 stationary; the uploader reports the affected points explicitly.

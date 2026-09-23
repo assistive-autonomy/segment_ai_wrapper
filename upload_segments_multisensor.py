@@ -30,6 +30,10 @@ from pathlib import Path
 from typing import Any, BinaryIO, Iterable
 
 import numpy as np
+from camera_motion import (
+    CAMERA_MOTION_METHOD, build_camera_motion, camera_extrinsic_at_frame,
+    scan_phase_from_message, transform_from_dict,
+)
 import rosbag2_py
 import yaml
 from rclpy.serialization import deserialize_message
@@ -60,8 +64,8 @@ EXPECTED_GROUP_TYPE = "multi_lidar_cam_association/msg/AssociationGroup"
 EXPECTED_TF_TYPE = "tf2_msgs/msg/TFMessage"
 ASSET_LIMIT_BYTES = 100 * 1024 * 1024
 TRACK_NAMESPACE = re.compile(r"^bevfusion_tracking/([^/]+)/fill$")
-CAMERA_GEOMETRY_METHOD = "ros_rectified_camera_info_tf_v1"
-UPLOAD_PROFILE = "associated_multisensor_original_8camera_v4"
+CAMERA_GEOMETRY_METHOD = "ros_rectified_camera_info_tf_scan_phase_v2"
+UPLOAD_PROFILE = "associated_multisensor_original_8camera_v5"
 
 
 @dataclass(frozen=True)
@@ -81,6 +85,8 @@ class GroupFrame:
     lidar_timestamps_ns: dict[str, int]
     camera_source_indices: dict[str, int]
     camera_timestamps_ns: dict[str, int]
+    camera_header_offsets_ns: dict[str, int] = field(default_factory=dict)
+    reference_lidar_topic: str = "/sensor/lidar/top/points"
 
 
 @dataclass(frozen=True)
@@ -136,6 +142,7 @@ class BagExport:
     lidar_startup_held_reference_counts: dict[str, int]
     lidar_startup_hold_max_ns: dict[str, int]
     lidar_scan_span_ns: dict[str, dict[str, int]]
+    camera_motion: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -613,6 +620,8 @@ def message_stamp_ns(message: Any, fallback: int) -> int:
 
 def read_association_groups(settings: Settings, mcap: Path, types: dict[str, str]) -> list[GroupFrame]:
     reader = _reader(mcap)
+    if hasattr(reader, "set_filter"):
+        reader.set_filter(rosbag2_py.StorageFilter(topics=[settings.association_topic]))
     group_type = get_message(types[settings.association_topic])
     lidar_topics = {item.topic for item in settings.lidars}
     camera_topics = {item.topic for item in settings.cameras}
@@ -647,6 +656,11 @@ def read_association_groups(settings: Settings, mcap: Path, types: dict[str, str
                     topic: stamp_ns(cameras_by_topic[topic].stamp)
                     for topic in camera_topics
                 },
+                camera_header_offsets_ns={
+                    topic: int(cameras_by_topic[topic].timestamp_offset_ms) * 1_000_000
+                    for topic in camera_topics
+                },
+                reference_lidar_topic=str(message.reference_lidar.topic),
             )
         )
     del reader
@@ -1075,6 +1089,8 @@ def read_deskew_geometry(
         tuple[str, str], tuple[np.ndarray, np.ndarray]
     ] = {}
     reader = _reader(mcap)
+    if hasattr(reader, "set_filter"):
+        reader.set_filter(rosbag2_py.StorageFilter(topics=list(settings.tf_topics)))
     try:
         while reader.has_next():
             topic, data, record_ns = reader.read_next()
@@ -1191,6 +1207,12 @@ def export_bag(
     group_count = len(groups)
     print("  Loading FastLIO trajectory for per-point LiDAR deskew...", flush=True)
     trajectory, geometry_tf_buffer = read_deskew_geometry(settings, mcap, types)
+    reference_topics = {g.reference_lidar_topic for g in groups}
+    if reference_topics != {"/sensor/lidar/top/points"}:
+        raise RuntimeError("camera scan-phase timing requires top-LiDAR association reference")
+    reference_topic = next(iter(reference_topics))
+    reference_sensor = next(s for s in settings.lidars if s.topic == reference_topic)
+    scan_phases = []
 
     selected_lidars = {
         sensor.topic: source_index_groups(groups, sensor.topic, "lidar")
@@ -1279,6 +1301,8 @@ def export_bag(
                 if not frame_id:
                     raise RuntimeError(f"empty PointCloud2 frame_id on {topic} source index {source_index}")
                 actual_stamp = message_stamp_ns(message, int(record_ns))
+                if topic == reference_topic:
+                    scan_phases.append(scan_phase_from_message(message))
                 asset_key = (
                     f"lidar/{sensor.name}/{LIDAR_DESKEW_METHOD}/"
                     f"source_{source_index:06d}.pcd"
@@ -1572,6 +1596,23 @@ def export_bag(
             )
         camera_extrinsics[lidar.name] = per_camera
 
+    association_offsets = {
+        c.name: groups[0].camera_header_offsets_ns[c.topic] for c in settings.cameras
+    }
+    if any(g.camera_header_offsets_ns != groups[0].camera_header_offsets_ns for g in groups):
+        raise RuntimeError("camera association offsets change within the bag")
+    top_frame = lidar_frames[reference_sensor.name][0]
+    assert top_frame is not None
+    camera_motion = build_camera_motion(
+        scan_phases,
+        {n: transform_from_dict(t) for n, t in camera_extrinsics[reference_sensor.name].items()},
+        association_offsets,
+        {c.name: [f.timestamp_ns for f in camera_frames[c.name] if f is not None]
+         for c in settings.cameras},
+        body_from_sensor_by_frame[top_frame.frame_id], trajectory,
+        settings.max_pose_extrapolation_ns, settings.max_startup_pose_hold_ns,
+    )
+
     print(f"    Scanned {record_count} source messages", flush=True)
     return BagExport(
         sample_name=sample_name,
@@ -1582,6 +1623,7 @@ def export_bag(
         camera_frames={name: [item for item in frames if item is not None] for name, frames in camera_frames.items()},
         camera_calibrations=camera_calibrations,
         camera_extrinsics=camera_extrinsics,
+        camera_motion=camera_motion,
         tracking_frames=[item for item in tracking_frames if item is not None],
         tf_sidecar=tf_sidecar,
         tf_message_counts=dict(tf_message_counts),
@@ -1633,7 +1675,8 @@ def summarize_export(settings: Settings, result: BagExport) -> None:
             f"  Camera {sensor.name}: {len(frames)} group frames "
             f"({unique_sources} original JPEG records), "
             f"{calibration.width}x{calibration.height}, {calibration.frame_id}, "
-            "rectified CameraInfo.P + static TF"
+            "rectified CameraInfo.P + motion-aware TF, "
+            f"capture phase {result.camera_motion['capture_offsets_ns'][sensor.name] / 1e6:.3f} ms"
         )
     annotation_count = sum(len(frame) for frame in result.tracking_frames)
     print(f"  Tracking: {len(result.tracking_frames)} frames, {annotation_count} cuboids, {result.unique_track_count} tracks")
@@ -1679,8 +1722,9 @@ def calibrated_images_for_group(
                         for row in calibration.intrinsic_matrix
                     ]
                 },
-                "extrinsics": json.loads(
-                    json.dumps(result.camera_extrinsics[lidar_name][camera.name])
+                "extrinsics": camera_extrinsic_at_frame(
+                    result.lidar_frames[lidar_name][group_index].ego_pose,
+                    result.camera_motion, camera.name, group_index,
                 ),
                 # ROS optical frames and rectified image coordinates follow
                 # the OpenCV x-right, y-down, z-forward convention.
@@ -1927,12 +1971,12 @@ def verify_remote_camera_geometry(
         raise RuntimeError(f"remote camera frame counts mismatch for {sample_name}")
     if metadata.get("upload_profile") != UPLOAD_PROFILE:
         raise RuntimeError(
-            f"remote sample {sample_name} uses an old upload profile; delete and recreate it"
+            f"remote sample {sample_name} uses an old upload profile; repair its camera geometry in place"
         )
     if metadata.get("camera_geometry") != CAMERA_GEOMETRY_METHOD:
         raise RuntimeError(
             f"remote sample {sample_name} has unversioned or stale camera geometry; "
-            "delete and recreate it"
+            "repair its camera geometry in place"
         )
     if metadata.get("camera_image_kind") != "association_selected_original_rectified_jpeg":
         raise RuntimeError(f"remote sample {sample_name} does not use original camera images")
@@ -1960,6 +2004,14 @@ def verify_remote_camera_geometry(
 
     camera_contracts = contract.get("cameras") or {}
     lidar_contracts = contract.get("lidars") or {}
+    motion = contract.get("camera_motion") or {}
+    if motion.get("method") != CAMERA_MOTION_METHOD:
+        raise RuntimeError(f"remote camera motion contract missing for {sample_name}")
+    for camera in settings.cameras:
+        data = motion.get("cameras", {}).get(camera.name, {})
+        if (len(data.get("map_from_camera", [])) != group_count or
+                len(data.get("exposure_timestamps_ns", [])) != group_count):
+            raise RuntimeError(f"remote camera motion frame count mismatch for {camera.name}")
     if set(camera_contracts) != {item.name for item in settings.cameras}:
         raise RuntimeError(f"remote camera calibration set mismatch for {sample_name}")
     if set(lidar_contracts) != {item.name for item in settings.lidars}:
@@ -1989,7 +2041,6 @@ def verify_remote_camera_geometry(
         lidar_contract = lidar_contracts.get(lidar.name) or {}
         if lidar_contract.get("extrinsic_direction") != "lidar_from_rectified_camera":
             raise RuntimeError(f"remote camera extrinsic direction mismatch for {sample_name}")
-        expected_extrinsics = lidar_contract.get("cameras") or {}
         for group_index, lidar_frame in enumerate(lidar_frames):
             calibrated = lidar_frame.get("images") or []
             if len(calibrated) != len(settings.cameras):
@@ -2026,7 +2077,7 @@ def verify_remote_camera_geometry(
                 )
                 _assert_numeric_structure_close(
                     image.get("extrinsics"),
-                    expected_extrinsics.get(camera.name),
+                    camera_extrinsic_at_frame(lidar_frame["ego_pose"], motion, camera.name, group_index),
                     f"{lidar.name}.{camera.name}.extrinsics",
                 )
 
@@ -2310,7 +2361,8 @@ def camera_geometry_contract(settings: Settings, result: BagExport) -> dict[str,
     return {
         "version": CAMERA_GEOMETRY_METHOD,
         "image_kind": "association_selected_original_rectified_jpeg",
-        "calibration_source": "ROS CameraInfo.P and R plus static /tf_static",
+        "calibration_source": "ROS CameraInfo.P/R, static rig TF, top-LiDAR scan phase and FastLIO poses",
+        "camera_motion": result.camera_motion,
         "cameras": cameras,
         "lidars": lidars,
     }
