@@ -12,7 +12,7 @@ install(
   DESTINATION lib/${PROJECT_NAME}
 )
 
-install(FILES lidar_deskew.py camera_motion.py DESTINATION lib/${PROJECT_NAME})
+install(FILES lidar_deskew.py camera_motion.py trajectory_quality.py DESTINATION lib/${PROJECT_NAME})
 
 install(
   DIRECTORY

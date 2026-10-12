@@ -54,6 +54,7 @@ from lidar_deskew import (
     RigidTransform,
     deskew_pointcloud_to_reference,
 )
+from trajectory_quality import validate_gyro_motion
 
 
 EXPECTED_LIDAR_TYPE = "sensor_msgs/msg/PointCloud2"
@@ -143,6 +144,7 @@ class BagExport:
     lidar_startup_hold_max_ns: dict[str, int]
     lidar_scan_span_ns: dict[str, dict[str, int]]
     camera_motion: dict[str, Any] = field(default_factory=dict)
+    trajectory_validation: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1080,20 +1082,42 @@ def read_deskew_geometry(
     settings: Settings,
     mcap: Path,
     types: dict[str, str],
+    validation_out: dict[str, Any] | None = None,
 ) -> tuple[PoseTrajectory, TfBuffer]:
     """Load the complete FastLIO trajectory and static LiDAR extrinsics."""
     tf_buffer = TfBuffer()
     tf_types = {topic: get_message(types[topic]) for topic in settings.tf_topics}
+    imu_types = {
+        topic: get_message(kind)
+        for topic, kind in types.items() if kind == "sensor_msgs/msg/Imu"
+    }
+    imu_records: dict[str, list[tuple[int, str, tuple[float, float, float]]]] = defaultdict(list)
     poses: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     static_edges: dict[
         tuple[str, str], tuple[np.ndarray, np.ndarray]
     ] = {}
     reader = _reader(mcap)
     if hasattr(reader, "set_filter"):
-        reader.set_filter(rosbag2_py.StorageFilter(topics=list(settings.tf_topics)))
+        reader.set_filter(rosbag2_py.StorageFilter(topics=[*settings.tf_topics, *imu_types]))
     try:
         while reader.has_next():
             topic, data, record_ns = reader.read_next()
+            if topic in imu_types:
+                message = deserialize_message(data, imu_types[topic])
+                # Association and SLAM use sensor clocks, not recording time.
+                # Invalid IMU headers cannot support this motion comparison.
+                header_stamp = message.header.stamp
+                if (int(header_stamp.sec) < 0
+                        or not 0 <= int(header_stamp.nanosec) < 1_000_000_000
+                        or stamp_ns(header_stamp) <= 0):
+                    continue
+                angular = message.angular_velocity
+                imu_records[topic].append((
+                    stamp_ns(header_stamp),
+                    normalize_frame_id(str(message.header.frame_id)),
+                    (float(angular.x), float(angular.y), float(angular.z)),
+                ))
+                continue
             if topic not in tf_types:
                 continue
             message = deserialize_message(data, tf_types[topic])
@@ -1190,7 +1214,50 @@ def read_deskew_geometry(
         if float(quaternions[index - 1] @ quaternions[index]) < 0.0:
             quaternions[index] *= -1.0
     tf_buffer.sort()
-    return PoseTrajectory(timestamps, translations, quaternions), tf_buffer
+    trajectory = PoseTrajectory(timestamps, translations, quaternions)
+    # The generated body->sensor-tree bridge identifies the actual FAST_LIO
+    # IMU origin. Do not substitute a different IMU or guess its clock/frame.
+    candidates = []
+    for topic, records in imu_records.items():
+        frames = {record[1] for record in records}
+        if len(frames) != 1 or not next(iter(frames)):
+            continue
+        pose = tf_buffer.lookup_pose(
+            settings.body_frame, next(iter(frames)), int(timestamps[0]),
+            settings.max_tf_delta_ns,
+        )
+        if (pose is not None and pose.is_static
+                and np.linalg.norm(pose.translation) < 1e-5
+                and abs(float(pose.rotation[3])) > 1.0 - 1e-10):
+            candidates.append((topic, records))
+    quality: dict[str, Any] = {
+        "method": "fastlio_recorded_gyro_consistency_v1",
+        "checked": False,
+        "reason_not_checked": "no recorded IMU coincident with the FAST_LIO body frame",
+    }
+    if candidates:
+        topic, records = max(candidates, key=lambda item: len(item[1]))
+        try:
+            quality.update(validate_gyro_motion(
+                trajectory, [record[0] for record in records],
+                [record[2] for record in records],
+            ))
+        except ValueError as exc:
+            raise RuntimeError(f"Unsafe LiDAR deskew trajectory in {mcap}: {exc}") from exc
+        quality["imu_topic"] = topic
+        quality["imu_frame"] = records[0][1]
+        if quality["checked"]:
+            quality.pop("reason_not_checked", None)
+            print(
+                "  Trajectory/IMU check: maximum rotation disagreement "
+                f"{quality['maximum_rotation_disagreement_degrees']:.2f} degrees",
+                flush=True,
+            )
+    if not quality["checked"]:
+        print(f"  Trajectory/IMU check unavailable: {quality['reason_not_checked']}", flush=True)
+    if validation_out is not None:
+        validation_out.update(quality)
+    return trajectory, tf_buffer
 
 
 def export_bag(
@@ -1206,7 +1273,10 @@ def export_bag(
     groups = read_association_groups(settings, mcap, types)
     group_count = len(groups)
     print("  Loading FastLIO trajectory for per-point LiDAR deskew...", flush=True)
-    trajectory, geometry_tf_buffer = read_deskew_geometry(settings, mcap, types)
+    trajectory_validation: dict[str, Any] = {}
+    trajectory, geometry_tf_buffer = read_deskew_geometry(
+        settings, mcap, types, trajectory_validation,
+    )
     reference_topics = {g.reference_lidar_topic for g in groups}
     if reference_topics != {"/sensor/lidar/top/points"}:
         raise RuntimeError("camera scan-phase timing requires top-LiDAR association reference")
@@ -1624,6 +1694,7 @@ def export_bag(
         camera_calibrations=camera_calibrations,
         camera_extrinsics=camera_extrinsics,
         camera_motion=camera_motion,
+        trajectory_validation=trajectory_validation,
         tracking_frames=[item for item in tracking_frames if item is not None],
         tf_sidecar=tf_sidecar,
         tf_message_counts=dict(tf_message_counts),
@@ -2390,6 +2461,7 @@ def sample_metadata(settings: Settings, result: BagExport, tf_url: str) -> dict[
         "upload_profile": UPLOAD_PROFILE,
         "lidar_geometry": LIDAR_DESKEW_METHOD,
         "lidar_motion_frame": settings.body_frame,
+        "lidar_trajectory_validation": result.trajectory_validation,
         "lidar_point_time_field": "time_stamp",
         "lidar_pose_extrapolation_limit_ns": settings.max_pose_extrapolation_ns,
         "lidar_startup_pose_hold_method": STARTUP_POSE_HOLD_METHOD,
