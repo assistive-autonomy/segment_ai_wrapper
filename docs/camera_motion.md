@@ -53,8 +53,9 @@ To roll back, use the SDK `update_sample` with that snapshot's exact UUID,
 remote sample still matches `after.json`. Do not delete/recreate the sample or
 send labels to an update endpoint.
 
-The portable Auto-tartdataset launcher uses the separately tagged
-`run-all-segments-uploader:camera-sync-v1`. Its `build_uploader_image.sh` rebuilds
-only the Python uploader layer and runs unit tests. The legacy `:local` image
-is retained because older raw-upload clients pin its source hash. No FAST_LIO,
-association, BEVFusion, tracker, TensorRT or orchestrator rebuild is needed.
+Both portable launchers use the validated `run-all-segments-uploader:local`
+image, including camera timing corrections and the trajectory motion guard.
+The maintainer-only `build_uploader_image.sh` rebuilds just the Python layer
+and runs unit tests in a separate `:candidate` image before promotion to `:local`.
+No FAST_LIO, association, BEVFusion, tracker, TensorRT or orchestrator rebuild
+is needed for uploader-only updates.
